@@ -4,7 +4,7 @@ Two robot dogs play 1v1 football in MuJoCo: a Unitree **Go2** (blue) against a U
 They are the same two models as our real robots, so the code is laid out to move onto them later.
 
 Videos:
-- [videos/match_selfplay.mp4](videos/match_selfplay.mp4): self-play RL player (Go2) vs hand-written player (A2), both on RL walking
+- [videos/match_selfplay.mp4](videos/match_selfplay.mp4): RL player (self-play, fine-tuned in full physics) on the Go2 vs hand-written player on the A2, both on RL walking
 - [videos/match_rl.mp4](videos/match_rl.mp4): hand-written players on RL walking
 - [videos/match_scripted.mp4](videos/match_scripted.mp4): first version, everything hand-written
 
@@ -20,8 +20,9 @@ uv run robo-dog-football --seconds 60 --seed 0 --out ""                  # headl
 uv run mjpython -m robo_dog_football.match --view                        # watch live (macOS needs mjpython)
 uv run python scripts/eval_walk.py --walker rl                            # command tracking test
 uv run python scripts/push_test.py --walker rl --push 1.6                 # shove test, counts falls
-uv run robo-dog-football --home-player rl --seconds 22 --seed 4 --out videos/match_selfplay.mp4
+uv run robo-dog-football --home-player rl --seconds 28 --seed 4 --out videos/match_selfplay.mp4
 uv run python scripts/eval_player.py --matches 8 --seconds 60             # RL player vs hand-written
+uv run python scripts/eval_player_batch.py                                # same, 256 matches at once
 ```
 
 Options: `--home` and `--away` pick `go2` or `a2` for each side, `--seed` changes kickoff positions,
@@ -104,20 +105,29 @@ so the player is trained in a fast 2D version of the same pitch (`rl/soccer2d.py
   Rewards: +10 / -10 per goal, small terms for moving the ball towards the goal and getting
   to the ball, a penalty for bumping the other robot.
 
+- **Fine-tuning in full physics** (`rl/match_env.py`, `scripts/finetune_player.py`): 256
+  complete MuJoCo matches stepped together in C threads with `mujoco.rollout`, both robots on
+  their RL walkers, about 230 times faster than real time. PPO continues from the 2D policy
+  against the hand-written player and a frozen copy of the 2D policy, with an extra penalty
+  for falling. Iteration 125 was kept: later iterations got more cautious and worse.
+
 ```bash
-uv run --group rl python scripts/train_player.py --bc --iters 400   # about 30 min on an M4
+uv run --group rl python scripts/train_player.py --bc --iters 400   # 2D self-play, ~30 min on an M4
+uv run --group rl python scripts/finetune_player.py --iters 125     # full physics, ~15 min
 ```
 
-Results against the hand-written player:
+Results against the hand-written player (`eval_player_batch.py`: 256 full-physics matches at
+once, about 2 hours of play per robot, policy on the Go2 in half and on the A2 in the other half):
 
-| | RL player | Hand-written |
-|---|---|---|
-| 2D sim, decided games (400 iterations) | wins 60% | wins 11% (rest draws) |
-| Full MuJoCo, 8 one-minute matches, sides and robots swapped | 9 goals | 5 goals |
+| Player | Goals for - against | Goal share | Falls per min (Go2 / A2) |
+|---|---|---|---|
+| Behaviour cloning only (`player_bc.npz`) | 158 - 205 | 44% | 1.85 / 0.84 |
+| 2D self-play (`player_2d.npz`) | 324 - 178 | 65% | 1.08 / 1.14 |
+| 2D self-play + full-physics fine-tune (`player.npz`) | 302 - 123 | 71% | 0.89 / 0.83 |
 
-The gap between the 2D and MuJoCo numbers is the 2D contact model being simpler than real
-leg-ball contact. Closing it (fine-tuning in MuJoCo, or a better ball contact model) is the
-obvious next step.
+On a second seed the fine-tuned player scored 69% against 62% for the 2D one, and beat the 2D
+player head to head 321 - 289. In 8 one-minute matches in the normal (slower, 1 kHz) match
+loop it beat the hand-written player 14 - 7. It is still weaker as the A2 than as the Go2.
 
 ## Files
 
@@ -127,7 +137,7 @@ src/robo_dog_football/
   gait.py        hand-written trot walking controller (velocity command -> torques)
   rl_walker.py   learned walking controller (same interface)
   rl_player.py   learned football player (self-play)
-  rl/            walking env, reference trot, 2D football sim, PPO
+  rl/            walking env, reference trot, 2D football sim, batched full match, PPO
   player.py      hand-written football behaviour (game state -> velocity command)
   match.py       game loop, scoring, video recording, CLI
 policies/        trained walking policies (numpy weights) and training logs
@@ -140,6 +150,7 @@ assets/a2   Unitree A2 from unitreerobotics/unitree_mujoco (BSD-3-Clause)
 
 - Match the sim to the real Go2 and A2 (motor gains, latency, IMU noise), then try the
   walking policies on the real robots.
-- Fine-tune the self-play player in full MuJoCo to close the 2D-to-3D gap.
+- Make the player stronger as the A2 (its ball contact is only through its legs).
+- Train the full-physics stage with more self-play against itself, not only fixed opponents.
 - Real kicks with a front leg, instead of pushing the ball.
 - Bridge to the real robots: ball and robot tracking plus `SportClient.Move`.

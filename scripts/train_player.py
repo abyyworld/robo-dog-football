@@ -193,10 +193,10 @@ def main():
         if it % 20 == 0:
             pool.append(copy.deepcopy(ppo.ac).eval())
             pool = pool[-20:]
-            torch.save(ppo.ac.state_dict(), out / "player.pt")
-            export_npz(ppo.ac, out / "player.npz")
-    torch.save(ppo.ac.state_dict(), out / "player.pt")
-    export_npz(ppo.ac, out / "player.npz")
+            torch.save(ppo.ac.state_dict(), out / "player_2d.pt")
+            export_npz(ppo.ac, out / "player_2d.npz")
+    torch.save(ppo.ac.state_dict(), out / "player_2d.pt")
+    export_npz(ppo.ac, out / "player_2d.npz")
 
 
 if __name__ == "__main__":

@@ -42,10 +42,14 @@ def _add_jersey(body: mujoco.MjsBody, kind: str, colour) -> None:
     )
 
 
-def build(home_kind: str = "go2", away_kind: str = "a2") -> mujoco.MjModel:
+def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep=0.001) -> mujoco.MjModel:
+    """pd_gains: optional {kind: (kp, kd)}. If given, the robots get position (PD) actuators
+    and the implicit integrator, as in walking-policy training; otherwise torque motors."""
     spec = mujoco.MjSpec()
     spec.modelname = "robo_dog_football"
-    spec.option.timestep = 0.001
+    spec.option.timestep = timestep
+    if pd_gains:
+        spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     spec.option.impratio = 10
     spec.visual.global_.offwidth = 1920
@@ -139,6 +143,14 @@ def build(home_kind: str = "go2", away_kind: str = "a2") -> mujoco.MjModel:
         ("away", away_kind, TEAM_COLOURS["red"], 1.5, [0, 0, 0, 1]),
     ):
         child = _robot_spec(kind)
+        if pd_gains:
+            kp, kd = pd_gains[kind]
+            for act in child.actuators:
+                lim = act.ctrlrange.copy()
+                act.set_to_position(kp=kp, kv=kd)
+                act.forcerange = lim
+                act.forcelimited = True
+                act.ctrllimited = False
         root = child.worldbody.first_body()
         root.pos = [0, 0, 0]
         _add_jersey(root, kind, colour)
