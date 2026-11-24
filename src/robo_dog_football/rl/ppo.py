@@ -54,12 +54,13 @@ class ActorCritic(nn.Module):
 class PPO:
     def __init__(self, env, lr=1e-3, gamma=0.99, lam=0.95, clip=0.2, epochs=5, minibatches=4,
                  horizon=24, ent_coef=0.005, vf_coef=1.0, desired_kl=0.01, max_grad=1.0,
-                 device="cpu", init_std=0.6):
+                 device="cpu", init_std=0.6, max_lr=1e-2):
         self.env = env
         self.dev = torch.device(device)
         self.ac = ActorCritic(env.obs_dim, env.act_dim, init_std=init_std).to(self.dev)
         self.opt = torch.optim.Adam(self.ac.parameters(), lr=lr)
         self.lr = lr
+        self.max_lr = max_lr
         self.__dict__.update(gamma=gamma, lam=lam, clip=clip, epochs=epochs, mb=minibatches,
                              horizon=horizon, ent=ent_coef, vf=vf_coef, kl_target=desired_kl,
                              max_grad=max_grad)
@@ -83,14 +84,16 @@ class PPO:
                 obs, r, done, info = self.env.step(a.cpu().numpy().astype(np.float64))
                 r = torch.from_numpy(r).to(self.dev)
                 # bootstrap through time-outs (they are not real terminations)
-                to = torch.from_numpy(info["timeout"] & ~info["fell"]).float().to(self.dev)
+                fell = info.get("fell", np.zeros_like(info["timeout"]))
+                to = torch.from_numpy(info["timeout"] & ~fell).float().to(self.dev)
                 r = r + self.gamma * v * to
                 obs_buf[t], act_buf[t], logp_buf[t] = self.obs, a, d.log_prob(a).sum(-1)
                 mu_buf[t] = d.mean
                 rew_buf[t], done_buf[t], val_buf[t] = r, torch.from_numpy(done).float().to(self.dev), v
                 self.obs = torch.from_numpy(obs).to(self.dev)
-                stats["lin_err"] += float(np.sqrt(info["lin_err"]).mean()) / T
-                stats["fell"] += float(info["fell"].mean()) / T
+                if "lin_err" in info:
+                    stats["lin_err"] += float(np.sqrt(info["lin_err"]).mean()) / T
+                stats["fell"] += float(fell.mean()) / T
             last_v = self.ac.value(self.ac.norm(self.obs))
         adv = torch.zeros(T, n, **z)
         gae = torch.zeros(n, **z)
@@ -125,7 +128,7 @@ class PPO:
                 if kl > self.kl_target * 2:
                     self.lr = max(1e-5, self.lr / 1.5)
                 elif kl < self.kl_target / 2:
-                    self.lr = min(1e-2, self.lr * 1.5)
+                    self.lr = min(self.max_lr, self.lr * 1.5)
                 for g in self.opt.param_groups:
                     g["lr"] = self.lr
                 ratio = torch.exp(logp - flat["logp"][idx])

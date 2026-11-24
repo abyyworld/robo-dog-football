@@ -1,0 +1,266 @@
+"""Fast 2D football for training the player layer (thousands of matches in parallel, numpy).
+
+Each robot is a body that follows a velocity command (vx, vy, wz) with the lag and limits
+measured from the learned walkers in MuJoCo. The ball rolls with light rolling resistance and
+gets hit by a few contact discs per robot (the Go2's head and feet; only the A2's feet, since
+the ball fits under its body). Hit strength and ball friction are randomised so the policy
+does not rely on one exact contact model.
+"""
+
+import numpy as np
+
+from ..scene import BALL_RADIUS, GOAL_HALF_WIDTH, HALF_LENGTH, HALF_WIDTH
+
+L, W, G, RB = HALF_LENGTH, HALF_WIDTH, GOAL_HALF_WIDTH, BALL_RADIUS
+
+# per kind: 0 = Go2, 1 = A2
+MAX_FWD = np.array([1.35, 1.6])
+MAX_BACK = 0.5
+MAX_SIDE = 0.5
+MAX_YAW = 2.0
+BODY_R = np.array([0.30, 0.40])            # robot-robot collision radius
+# contact discs in the body frame: (x, y, r)
+DISCS = [
+    np.array([[0.30, 0.0, 0.06], [0.19, 0.14, 0.03], [0.19, -0.14, 0.03],
+              [-0.19, 0.14, 0.03], [-0.19, -0.14, 0.03]]),
+    np.array([[0.26, 0.20, 0.04], [0.26, -0.20, 0.04], [-0.26, 0.20, 0.04],
+              [-0.26, -0.20, 0.04], [0.26, 0.20, 0.04]]),   # pad to same count
+]
+DISCS = np.stack(DISCS)                     # (2 kinds, 5, 3)
+
+OBS_DIM = 28
+ACT_DIM = 3
+
+
+def rot(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    return c, s
+
+
+def to_body(vec, yaw):
+    c, s = rot(yaw)
+    return np.stack([c * vec[..., 0] + s * vec[..., 1], -s * vec[..., 0] + c * vec[..., 1]], -1)
+
+
+def to_world(vec, yaw):
+    c, s = rot(yaw)
+    return np.stack([c * vec[..., 0] - s * vec[..., 1], s * vec[..., 0] + c * vec[..., 1]], -1)
+
+
+class Soccer2D:
+    dt = 0.1
+    substeps = 5
+    max_steps = 300      # 30 s
+
+    def __init__(self, n, seed=0):
+        self.n = n
+        self.rng = np.random.default_rng(seed)
+        self.pos = np.zeros((n, 2, 2))
+        self.yaw = np.zeros((n, 2))
+        self.vb = np.zeros((n, 2, 3))      # actual body velocity (vx, vy, wz)
+        self.vs = np.zeros((n, 2, 3))      # slew-limited command
+        self.cmd = np.zeros((n, 2, 3))
+        self.ball = np.zeros((n, 2))
+        self.bvel = np.zeros((n, 2))
+        self.kind = np.zeros((n, 2), dtype=int)
+        self.steps = np.zeros(n, dtype=int)
+        self.last_act = np.zeros((n, 2, 3))
+        self.kick_gain = np.ones(n)
+        self.ball_dec = np.ones(n)
+        self.tau = np.ones(n)
+        self.score = np.zeros((n, 2))
+        self.reset(np.arange(n))
+
+    def reset(self, idx):
+        k = len(idx)
+        if k == 0:
+            return
+        r = self.rng
+        self.kind[idx, 0] = r.integers(0, 2, k)
+        self.kind[idx, 1] = r.integers(0, 2, k)
+        self.pos[idx, 0] = np.stack([r.uniform(-0.6, -0.3, k) * L, r.uniform(-0.8, 0.8, k)], -1)
+        self.pos[idx, 1] = np.stack([r.uniform(0.3, 0.6, k) * L, r.uniform(-0.8, 0.8, k)], -1)
+        self.yaw[idx, 0] = r.uniform(-0.5, 0.5, k)
+        self.yaw[idx, 1] = np.pi + r.uniform(-0.5, 0.5, k)
+        # sometimes start from a random mid-game situation instead of a kickoff
+        mid = r.random(k) < 0.5
+        mi = idx[mid]
+        m = len(mi)
+        self.pos[mi] = np.stack([r.uniform(-L + 0.4, L - 0.4, (m, 2)), r.uniform(-W + 0.4, W - 0.4, (m, 2))], -1)
+        self.yaw[mi] = r.uniform(-np.pi, np.pi, (m, 2))
+        self.ball[idx] = np.stack([r.uniform(-0.2, 0.2, k), r.uniform(-0.3, 0.3, k)], -1)
+        self.ball[mi] = np.stack([r.uniform(-L + 0.5, L - 0.5, m), r.uniform(-W + 0.4, W - 0.4, m)], -1)
+        self.bvel[idx] = 0
+        self.vb[idx] = 0
+        self.vs[idx] = 0
+        self.cmd[idx] = 0
+        self.last_act[idx] = 0
+        self.steps[idx] = 0
+        self.kick_gain[idx] = r.uniform(1.2, 3.5, k)
+        self.ball_dec[idx] = r.uniform(0.08, 0.35, k)
+        self.tau[idx] = r.uniform(0.08, 0.2, k)
+        self.score[idx] = 0
+
+    # ---- observations ---------------------------------------------------
+    def observe(self, side):
+        """Egocentric observation for robot `side` (0 or 1) in every env, mirrored so that
+        every robot attacks towards +x."""
+        n = self.n
+        me, op = side, 1 - side
+        sgn = 1.0 if side == 0 else -1.0
+        p = self.pos[:, me] * sgn
+        po = self.pos[:, op] * sgn
+        b = self.ball * sgn
+        bv = self.bvel * sgn
+        yaw = self.yaw[:, me] + (0 if side == 0 else np.pi)
+        yo = self.yaw[:, op] + (0 if side == 0 else np.pi)
+        vo_world = to_world(self.vb[:, op, :2], self.yaw[:, op]) * sgn
+        goal = np.array([L, 0.0])
+        own = np.array([-L, 0.0])
+        rel = lambda v: to_body(v - p, yaw)
+        obs = np.concatenate([
+            p / np.array([L, W]), np.sin(yaw)[:, None], np.cos(yaw)[:, None],
+            self.vb[:, me],
+            rel(b), to_body(bv, yaw), b / np.array([L, W]),
+            rel(po), np.sin(yo - yaw)[:, None], np.cos(yo - yaw)[:, None], to_body(vo_world, yaw),
+            rel(np.broadcast_to(goal, (n, 2))), rel(np.broadcast_to(own, (n, 2))),
+            self.kind[:, me:me + 1].astype(float), self.kind[:, op:op + 1].astype(float),
+            self.last_act[:, me],
+        ], 1)
+        return obs.astype(np.float32)
+
+    # ---- dynamics -------------------------------------------------------
+    def _command(self, act, side):
+        a = np.clip(act, -1, 1)
+        kind = self.kind[:, side]
+        vx = np.where(a[:, 0] > 0, a[:, 0] * MAX_FWD[kind], a[:, 0] * MAX_BACK)
+        return np.stack([vx, a[:, 1] * MAX_SIDE, a[:, 2] * MAX_YAW], -1)
+
+    def step(self, act0, act1):
+        n, h = self.n, self.dt / self.substeps
+        self.cmd[:, 0] = self._command(act0, 0)
+        self.cmd[:, 1] = self._command(act1, 1)
+        self.last_act[:, 0] = np.clip(act0, -1, 1)
+        self.last_act[:, 1] = np.clip(act1, -1, 1)
+        bx_old = self.ball[:, 0].copy()
+        d_old = np.linalg.norm(self.ball[:, None] - self.pos, axis=-1)
+        bump = np.zeros(n)
+        goal = np.zeros(n, dtype=int)      # +1 home (side 0) scored, -1 away scored
+        for _ in range(self.substeps):
+            lim = np.array([2.0, 2.0, 6.0]) * h
+            self.vs += np.clip(self.cmd - self.vs, -lim, lim)
+            self.vb += (self.vs - self.vb) * (h / self.tau)[:, None, None]
+            vw = to_world(self.vb[..., :2], self.yaw)
+            self.pos += vw * h
+            self.yaw += self.vb[..., 2] * h
+            self.pos[..., 0] = np.clip(self.pos[..., 0], -L + 0.25, L - 0.25)
+            self.pos[..., 1] = np.clip(self.pos[..., 1], -W + 0.2, W - 0.2)
+            # robot-robot contact
+            dvec = self.pos[:, 0] - self.pos[:, 1]
+            dist = np.linalg.norm(dvec, axis=-1) + 1e-6
+            rsum = BODY_R[self.kind[:, 0]] + BODY_R[self.kind[:, 1]]
+            over = np.clip(rsum - dist, 0, None)
+            push = (dvec / dist[:, None]) * (over / 2)[:, None]
+            self.pos[:, 0] += push
+            self.pos[:, 1] -= push
+            bump += over > 0
+            # ball rolling
+            self.ball += self.bvel * h
+            sp = np.linalg.norm(self.bvel, axis=-1) + 1e-9
+            self.bvel *= (np.clip(sp - self.ball_dec * h, 0, None) / sp)[:, None]
+            # ball-robot contacts
+            for s in (0, 1):
+                discs = DISCS[self.kind[:, s]]                         # (n, 5, 3)
+                off = to_world(discs[..., :2], self.yaw[:, s, None])   # (n, 5, 2)
+                c = self.pos[:, s, None] + off
+                wz = self.vb[:, s, 2][:, None]
+                vd = vw[:, s, None] + np.stack([-wz * off[..., 1], wz * off[..., 0]], -1)
+                diff = self.ball[:, None] - c
+                dd = np.linalg.norm(diff, axis=-1) + 1e-9
+                hit = dd < RB + discs[..., 2]
+                if not hit.any():
+                    continue
+                # use the deepest contact per env
+                pen = np.where(hit, RB + discs[..., 2] - dd, -1)
+                j = pen.argmax(1)
+                e = np.nonzero(hit.any(1))[0]
+                jj = j[e]
+                nrm = diff[e, jj] / dd[e, jj, None]
+                self.ball[e] = c[e, jj] + nrm * (RB + discs[e, jj, 2])[:, None]
+                vn_b = np.sum(self.bvel[e] * nrm, -1)
+                vn_d = np.sum(vd[e, jj] * nrm, -1)
+                target = np.where(vn_d > 0, self.kick_gain[e] * vn_d, -0.3 * vn_b)
+                dv = np.clip(target - vn_b, 0, None)
+                self.bvel[e] += dv[:, None] * nrm
+            # walls and goals
+            yb = np.abs(self.ball[:, 1]) > W - RB
+            self.bvel[yb, 1] *= -0.6
+            self.ball[:, 1] = np.clip(self.ball[:, 1], -W + RB, W - RB)
+            in_mouth = np.abs(self.ball[:, 1]) < G - RB * 0.5
+            xb = (np.abs(self.ball[:, 0]) > L - RB) & ~in_mouth
+            self.bvel[xb, 0] *= -0.6
+            self.ball[xb, 0] = np.clip(self.ball[xb, 0], -L + RB, L - RB)
+            scored = (np.abs(self.ball[:, 0]) > L + RB) & in_mouth & (goal == 0)
+            goal[scored] = np.where(self.ball[scored, 0] > 0, 1, -1)
+            self.ball[:, 0] = np.clip(self.ball[:, 0], -L - 0.5, L + 0.5)
+
+        self.steps += 1
+        d_new = np.linalg.norm(self.ball[:, None] - self.pos, axis=-1)
+        rew = np.zeros((n, 2))
+        for s, sgn in ((0, 1.0), (1, -1.0)):
+            rew[:, s] = (10.0 * goal * sgn
+                         + 1.0 * (self.ball[:, 0] - bx_old) * sgn
+                         + 0.5 * np.where(d_old[:, s] > 0.5, d_old[:, s] - d_new[:, s], 0.0)
+                         - 0.2 * bump)
+        self.score[:, 0] += goal == 1
+        self.score[:, 1] += goal == -1
+        timeout = self.steps >= self.max_steps
+        done = (goal != 0) | timeout
+        info = {"goal": goal.copy(), "timeout": timeout & (goal == 0), "bump": bump}
+        return rew, done, info
+
+
+def scripted_actions(env: Soccer2D, side, mode):
+    """Vectorised version of the hand-written Player, returning normalised actions.
+    `mode` is a bool array (dribbling or not) kept by the caller."""
+    n = env.n
+    sgn = 1.0 if side == 0 else -1.0
+    p = env.pos[:, side] * sgn
+    yaw = env.yaw[:, side] + (0 if side == 0 else np.pi)
+    b = env.ball * sgn + 0.35 * env.bvel * sgn
+    b[:, 0] = np.clip(b[:, 0], -L + 0.15, L - 0.15)
+    b[:, 1] = np.clip(b[:, 1], -W + 0.15, W - 0.15)
+    kind = env.kind[:, side]
+    nose = np.where(kind == 0, 0.33, 0.42)
+    goal = np.array([L + 0.3, 0.0])
+    u = goal - b
+    u /= np.linalg.norm(u, axis=-1, keepdims=True) + 1e-9
+    perp = np.stack([-u[:, 1], u[:, 0]], -1)
+    rel = p - b
+    along = np.sum(rel * u, -1)
+    sidev = np.sum(rel * perp, -1)
+    stand = RB + nose + 0.05
+    head_err = np.arctan2(u[:, 1], u[:, 0]) - yaw
+    head_err = (head_err + np.pi) % (2 * np.pi) - np.pi
+    aligned = (along < -0.05) & (np.abs(sidev) < 0.18) & (np.abs(head_err) < 0.45)
+    lose = (along > 0.0) | (np.abs(sidev) > 0.35) | (along < -(stand + 0.6))
+    mode[:] = np.where(mode, ~lose, aligned & (along > -(stand + 0.35)))
+    maxv = MAX_FWD[kind] * 0.9
+    behind = b - u * (stand + 0.15)[:, None]
+    around = (along > -stand * 0.6) & (np.abs(sidev) < stand + 0.25)
+    s = np.where(sidev >= 0, 1.0, -1.0)
+    circ = b + perp * (s * (stand + 0.35))[:, None] - u * 0.25
+    tgt = np.where(around[:, None], circ, behind)
+    tgt = np.where(mode[:, None], b + u * 0.8, tgt)
+    to_t = tgt - p
+    dist = np.linalg.norm(to_t, axis=-1) + 1e-9
+    to_b = b - p
+    face = np.where(mode[:, None], u, np.where((dist > 0.9)[:, None], to_t, to_b))
+    speed = np.where(mode, maxv, np.clip(1.4 * dist, 0, maxv))
+    vw = to_t / dist[:, None] * np.minimum(speed, 3 * dist)[:, None]
+    herr = np.arctan2(face[:, 1], face[:, 0]) - yaw
+    herr = (herr + np.pi) % (2 * np.pi) - np.pi
+    vw *= np.clip(1.2 - np.abs(herr) / 1.5, 0.3, 1.0)[:, None]
+    vb = to_body(vw, yaw)
+    vx = np.where(vb[:, 0] > 0, vb[:, 0] / MAX_FWD[kind], vb[:, 0] / MAX_BACK)
+    return np.stack([vx, vb[:, 1] / MAX_SIDE, 3.0 * herr / MAX_YAW], -1).clip(-1, 1)

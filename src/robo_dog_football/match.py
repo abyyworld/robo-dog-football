@@ -18,7 +18,7 @@ NAMES = {"go2": "GO2", "a2": "A2"}
 
 
 class Match:
-    def __init__(self, home="go2", away="a2", seed=0, walker="scripted"):
+    def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted")):
         self.m = scene.build(home, away)
         self.d = mujoco.MjData(self.m)
         self.rng = np.random.default_rng(seed)
@@ -32,6 +32,11 @@ class Match:
                   for r in self.robots]
         self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=speeds[0]),
                         Player(attack_dir=-1, nose=NOSE[away], max_speed=speeds[1])]
+        self.player_kinds = tuple(players)
+        for i, kind in enumerate(players):
+            if kind == "rl":
+                from .rl_player import RLPlayer
+                self.players[i] = RLPlayer(side=i)
         self.goals = []           # (time, scorer index)
         self.falls = 0
         self.ball_q = self.m.jnt_qposadr[self.m.joint("ball").id]
@@ -50,7 +55,8 @@ class Match:
         self.robots[1].reset(L * 0.45, self.rng.uniform(-0.6, 0.6), np.pi)
         self.place_ball([0.0, self.rng.uniform(-0.3, 0.3)])
         for p in self.players:
-            p.mode = "approach"
+            if p.mode != "rl":
+                p.mode = "approach"
         mujoco.mj_forward(self.m, self.d)
 
     def place_ball(self, xy):
@@ -80,6 +86,9 @@ class Match:
         for i, (robot, player) in enumerate(zip(self.robots, self.players)):
             if self.pause > 0:
                 robot.set_command(0, 0, 0)
+                continue
+            if hasattr(player, "act_match"):
+                robot.set_command(*player.act_match(self, dt))
                 continue
             other = self.robots[1 - i].pose()
             other_drib = self.players[1 - i].mode == "dribble"
@@ -144,9 +153,11 @@ class Recorder:
         try:
             self.font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 34)
             self.big = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 80)
+            self.small = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
         except OSError:
             self.font = ImageFont.load_default(size=34)
             self.big = ImageFont.load_default(size=80)
+            self.small = ImageFont.load_default(size=22)
 
     def __call__(self, match: Match):
         from PIL import Image, ImageDraw
@@ -169,6 +180,10 @@ class Recorder:
         draw.ellipse([x0 - 52, 28, x0 - 28, 52], fill=(40, 100, 240))
         draw.ellipse([x0 + tw + 28, 28, x0 + tw + 52, 52], fill=(240, 50, 40))
         draw.text((x0, 22), text, font=self.font, fill=(255, 255, 255))
+        sub = "  vs  ".join(("RL player" if p == "rl" else "scripted player") for p in match.player_kinds)
+        sw = draw.textlength(sub, font=self.small)
+        draw.text(((img.width - sw) / 2, 72), sub, font=self.small, fill=(255, 255, 255),
+                  stroke_width=2, stroke_fill=(0, 0, 0))
         mins, secs = divmod(int(match.time), 60)
         draw.text((24, 22), f"{mins}:{secs:02d}", font=self.font, fill=(255, 255, 255),
                   stroke_width=3, stroke_fill=(0, 0, 0))
@@ -190,6 +205,8 @@ def main():
     ap = argparse.ArgumentParser(description="Robot dog football: Go2 vs A2 in MuJoCo")
     ap.add_argument("--seconds", type=float, default=25)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--home-player", default="scripted", choices=["rl", "scripted"])
+    ap.add_argument("--away-player", default="scripted", choices=["rl", "scripted"])
     ap.add_argument("--walker", default="rl", choices=["rl", "scripted"],
                     help="rl: trained walking policies in policies/, scripted: hand-written trot")
     ap.add_argument("--home", default="go2", choices=["go2", "a2"])
@@ -198,7 +215,7 @@ def main():
     ap.add_argument("--view", action="store_true", help="open the interactive viewer (macOS: run with mjpython)")
     args = ap.parse_args()
 
-    match = Match(args.home, args.away, args.seed, args.walker)
+    match = Match(args.home, args.away, args.seed, args.walker, (args.home_player, args.away_player))
     if args.view:
         import time
 
