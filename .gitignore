@@ -6,3 +6,5 @@ dist/
 *.egg-info
 .DS_Store
 MUJOCO_LOG.TXT
+policies/*.pt
+policies/*.out

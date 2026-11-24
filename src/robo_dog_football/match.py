@@ -18,15 +18,20 @@ NAMES = {"go2": "GO2", "a2": "A2"}
 
 
 class Match:
-    def __init__(self, home="go2", away="a2", seed=0):
+    def __init__(self, home="go2", away="a2", seed=0, walker="scripted"):
         self.m = scene.build(home, away)
         self.d = mujoco.MjData(self.m)
         self.rng = np.random.default_rng(seed)
         self.kinds = (home, away)
-        self.robots = [TrotController(self.m, self.d, "home/", home),
-                       TrotController(self.m, self.d, "away/", away)]
-        self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=self.robots[0].cfg.max_v[0]),
-                        Player(attack_dir=-1, nose=NOSE[away], max_speed=self.robots[1].cfg.max_v[0])]
+        if walker == "rl":
+            from .rl_walker import RLWalker as Walker
+        else:
+            Walker = TrotController
+        self.robots = [Walker(self.m, self.d, "home/", home), Walker(self.m, self.d, "away/", away)]
+        speeds = [getattr(r, "wcfg", None) and r.wcfg.cmd_range[0][1] * 0.9 or r.cfg.max_v[0]
+                  for r in self.robots]
+        self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=speeds[0]),
+                        Player(attack_dir=-1, nose=NOSE[away], max_speed=speeds[1])]
         self.goals = []           # (time, scorer index)
         self.falls = 0
         self.ball_q = self.m.jnt_qposadr[self.m.joint("ball").id]
@@ -185,13 +190,15 @@ def main():
     ap = argparse.ArgumentParser(description="Robot dog football: Go2 vs A2 in MuJoCo")
     ap.add_argument("--seconds", type=float, default=25)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--walker", default="rl", choices=["rl", "scripted"],
+                    help="rl: trained walking policies in policies/, scripted: hand-written trot")
     ap.add_argument("--home", default="go2", choices=["go2", "a2"])
     ap.add_argument("--away", default="a2", choices=["go2", "a2"])
     ap.add_argument("--out", default="videos/match.mp4", help="video path, or '' for no video")
     ap.add_argument("--view", action="store_true", help="open the interactive viewer (macOS: run with mjpython)")
     args = ap.parse_args()
 
-    match = Match(args.home, args.away, args.seed)
+    match = Match(args.home, args.away, args.seed, args.walker)
     if args.view:
         import time
 
