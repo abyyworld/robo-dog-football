@@ -1,0 +1,23 @@
+[project]
+name = "robo-dog-football"
+version = "0.1.0"
+description = "Two robot dogs (Unitree Go2 vs A2) playing football in MuJoCo"
+readme = "README.md"
+authors = [
+    { name = "abyyworld", email = "annolieberto@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "imageio>=2.38.2",
+    "imageio-ffmpeg>=0.8.1",
+    "mujoco>=4.0.1",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+]
+
+[project.scripts]
+robo-dog-football = "robo_dog_football.match:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"

@@ -1,0 +1,217 @@
+"""Runs a 1v1 match (Go2 vs A2), keeps score, and optionally records a video.
+
+    uv run robo-dog-football --seconds 25 --out videos/match.mp4
+"""
+
+import argparse
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+from . import scene
+from .gait import TrotController
+from .player import Player
+
+NOSE = {"go2": 0.33, "a2": 0.42}
+NAMES = {"go2": "GO2", "a2": "A2"}
+
+
+class Match:
+    def __init__(self, home="go2", away="a2", seed=0):
+        self.m = scene.build(home, away)
+        self.d = mujoco.MjData(self.m)
+        self.rng = np.random.default_rng(seed)
+        self.kinds = (home, away)
+        self.robots = [TrotController(self.m, self.d, "home/", home),
+                       TrotController(self.m, self.d, "away/", away)]
+        self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=self.robots[0].cfg.max_v[0]),
+                        Player(attack_dir=-1, nose=NOSE[away], max_speed=self.robots[1].cfg.max_v[0])]
+        self.goals = []           # (time, scorer index)
+        self.falls = 0
+        self.ball_q = self.m.jnt_qposadr[self.m.joint("ball").id]
+        self.ball_v = self.m.jnt_dofadr[self.m.joint("ball").id]
+        self.score = [0, 0]
+        self.time = 0.0
+        self.pause = 0.0          # seconds left of the post-goal celebration
+        self.banner = None
+        self.stuck_timer = 0.0
+        self.kickoff()
+
+    # ---- game flow ------------------------------------------------------
+    def kickoff(self):
+        L = scene.HALF_LENGTH
+        self.robots[0].reset(-L * 0.45, self.rng.uniform(-0.6, 0.6), 0.0)
+        self.robots[1].reset(L * 0.45, self.rng.uniform(-0.6, 0.6), np.pi)
+        self.place_ball([0.0, self.rng.uniform(-0.3, 0.3)])
+        for p in self.players:
+            p.mode = "approach"
+        mujoco.mj_forward(self.m, self.d)
+
+    def place_ball(self, xy):
+        q = self.d.qpos
+        q[self.ball_q:self.ball_q + 3] = [xy[0], xy[1], scene.BALL_RADIUS]
+        q[self.ball_q + 3:self.ball_q + 7] = [1, 0, 0, 0]
+        self.d.qvel[self.ball_v:self.ball_v + 6] = 0
+
+    def ball(self):
+        return (self.d.qpos[self.ball_q:self.ball_q + 3].copy(),
+                self.d.qvel[self.ball_v:self.ball_v + 3].copy())
+
+    def check_goal(self):
+        (x, y, _), _ = self.ball()
+        if abs(y) < scene.GOAL_HALF_WIDTH and abs(x) > scene.HALF_LENGTH + scene.BALL_RADIUS:
+            scorer = 0 if x > 0 else 1
+            self.score[scorer] += 1
+            self.goals.append((round(self.time, 1), scorer))
+            self.pause = 2.0
+            self.banner = f"GOAL  {NAMES[self.kinds[scorer]]}!"
+            return True
+        return False
+
+    def step_control(self, dt):
+        """Called at the player rate: decide velocity commands."""
+        ball, bvel = self.ball()
+        for i, (robot, player) in enumerate(zip(self.robots, self.players)):
+            if self.pause > 0:
+                robot.set_command(0, 0, 0)
+                continue
+            other = self.robots[1 - i].pose()
+            other_drib = self.players[1 - i].mode == "dribble"
+            robot.set_command(*player.act(robot.pose(), ball, bvel, other, other_drib))
+
+    def run(self, seconds, on_frame=None, fps=30, control_hz=50):
+        dt = self.m.opt.timestep
+        steps_per_ctrl = int(round(1 / (control_hz * dt)))
+        steps_per_frame = int(round(1 / (fps * dt)))
+        n = int(seconds / dt)
+        last_ball = self.ball()[0][:2]
+        for k in range(n):
+            if k % steps_per_ctrl == 0:
+                self.step_control(steps_per_ctrl * dt)
+            for robot in self.robots:
+                robot.step(dt)
+            mujoco.mj_step(self.m, self.d)
+            self.time += dt
+
+            if self.pause > 0:
+                self.pause -= dt
+                if self.pause <= 0:
+                    self.banner = None
+                    self.kickoff()
+            else:
+                self.check_goal()
+                # referee: stand up a fallen robot, re-drop a ball stuck in a corner
+                for robot in self.robots:
+                    if robot.fallen():
+                        self.falls += 1
+                        x, y, yaw = robot.pose()
+                        robot.reset(x, y, yaw)
+                if k % steps_per_ctrl == 0:
+                    b = self.ball()[0][:2]
+                    if np.linalg.norm(b - last_ball) < 0.02:
+                        self.stuck_timer += steps_per_ctrl * dt
+                    else:
+                        self.stuck_timer = 0.0
+                    last_ball = b
+                    bz = self.ball()[0]
+                    out = (abs(bz[0]) > scene.HALF_LENGTH + scene.GOAL_DEPTH + 0.2
+                           or abs(bz[1]) > scene.HALF_WIDTH + 0.2 or bz[2] > 1.5)
+                    if self.stuck_timer > 6.0 or out:
+                        self.place_ball([0.0, self.rng.uniform(-0.5, 0.5)])
+                        self.stuck_timer = 0.0
+            if on_frame is not None and k % steps_per_frame == 0:
+                on_frame(self)
+
+
+class Recorder:
+    """Renders frames with a camera that follows the play, plus a scoreboard."""
+
+    def __init__(self, match: Match, width=1280, height=720):
+        from PIL import ImageFont
+
+        self.r = mujoco.Renderer(match.m, height, width)
+        self.cam = mujoco.MjvCamera()
+        self.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        self.cam.azimuth, self.cam.elevation, self.cam.distance = 90.0, -38.0, 7.6
+        self.look = np.array([0.0, 0.0, 0.2])
+        self.frames = []
+        try:
+            self.font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 34)
+            self.big = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 80)
+        except OSError:
+            self.font = ImageFont.load_default(size=34)
+            self.big = ImageFont.load_default(size=80)
+
+    def __call__(self, match: Match):
+        from PIL import Image, ImageDraw
+
+        ball = match.ball()[0]
+        robots = np.array([r.pose()[:2] for r in match.robots])
+        focus = 0.6 * ball[:2] + 0.2 * robots.sum(0)
+        focus[0] = np.clip(focus[0], -1.7, 1.7)
+        focus[1] = np.clip(focus[1], -0.8, 0.8) + 0.3
+        self.look[:2] += 0.04 * (focus - self.look[:2])
+        self.cam.lookat[:] = self.look
+        self.r.update_scene(match.d, self.cam)
+        img = Image.fromarray(self.r.render())
+        draw = ImageDraw.Draw(img)
+        h, a = (NAMES[k] for k in match.kinds)
+        text = f"{h}  {match.score[0]} - {match.score[1]}  {a}"
+        tw = draw.textlength(text, font=self.font)
+        x0 = (img.width - tw) / 2
+        draw.rounded_rectangle([x0 - 70, 14, x0 + tw + 70, 66], 12, fill=(15, 18, 25))
+        draw.ellipse([x0 - 52, 28, x0 - 28, 52], fill=(40, 100, 240))
+        draw.ellipse([x0 + tw + 28, 28, x0 + tw + 52, 52], fill=(240, 50, 40))
+        draw.text((x0, 22), text, font=self.font, fill=(255, 255, 255))
+        mins, secs = divmod(int(match.time), 60)
+        draw.text((24, 22), f"{mins}:{secs:02d}", font=self.font, fill=(255, 255, 255),
+                  stroke_width=3, stroke_fill=(0, 0, 0))
+        if match.banner:
+            bw = draw.textlength(match.banner, font=self.big)
+            draw.text(((img.width - bw) / 2, img.height * 0.4), match.banner, font=self.big,
+                      fill=(255, 230, 60), stroke_width=5, stroke_fill=(0, 0, 0))
+        self.frames.append(np.asarray(img))
+
+    def save(self, path, fps=30):
+        import imageio.v2 as imageio
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        imageio.mimsave(path, self.frames, fps=fps, codec="libx264", quality=8,
+                        macro_block_size=8)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Robot dog football: Go2 vs A2 in MuJoCo")
+    ap.add_argument("--seconds", type=float, default=25)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--home", default="go2", choices=["go2", "a2"])
+    ap.add_argument("--away", default="a2", choices=["go2", "a2"])
+    ap.add_argument("--out", default="videos/match.mp4", help="video path, or '' for no video")
+    ap.add_argument("--view", action="store_true", help="open the interactive viewer (macOS: run with mjpython)")
+    args = ap.parse_args()
+
+    match = Match(args.home, args.away, args.seed)
+    if args.view:
+        import time
+
+        import mujoco.viewer
+
+        with mujoco.viewer.launch_passive(match.m, match.d) as v:
+            while v.is_running():
+                t0 = time.time()
+                match.run(1 / 30)
+                v.sync()
+                time.sleep(max(0, 1 / 30 - (time.time() - t0)))
+        return
+    rec = Recorder(match) if args.out else None
+    match.run(args.seconds, on_frame=rec)
+    print(f"final score {NAMES[args.home]} {match.score[0]} - {match.score[1]} {NAMES[args.away]}"
+          f"  goals {match.goals}  falls {match.falls}")
+    if rec:
+        rec.save(args.out)
+        print(f"saved {args.out}")
+
+
+if __name__ == "__main__":
+    main()
