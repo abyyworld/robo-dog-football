@@ -10,7 +10,7 @@ import numpy as np
 
 from .gait import LEGS, TrotController
 from .gait import CONFIGS as GAIT
-from .realism import NOISE
+from .realism import ENCODER_BIAS, GYRO_BIAS, NOISE
 from .rl.reference import reference_q
 from .rl.walk_env import WALK_CONFIGS
 
@@ -31,6 +31,7 @@ class MLPPolicy:
         self.layers = [(z[f"w{i}"], z[f"b{i}"]) for i in range(n)]
 
     def __call__(self, obs):
+        obs = obs[..., :len(self.mean)]   # older players were trained without the last inputs
         x = np.clip((obs - self.mean) / self.std, -5, 5)
         for i, (w, b) in enumerate(self.layers):
             x = w @ x + b
@@ -46,6 +47,9 @@ class RLWalker(TrotController):
         self.rng = np.random.default_rng(seed)
         # policy output reaches the motor drivers this much later
         self.delay = self.rng.uniform(*NOISE.control_delay) if realistic else 0.0
+        # fixed calibration offsets of this robot's joint encoders and gyro
+        self.enc_bias = self.rng.uniform(-ENCODER_BIAS, ENCODER_BIAS, 12) if realistic else np.zeros(12)
+        self.gyro_bias = self.rng.uniform(-GYRO_BIAS, GYRO_BIAS, 3) if realistic else np.zeros(3)
         self.pending = []                # (time left, action) waiting to reach the drivers
         self.wcfg = WALK_CONFIGS[kind]
         self.policy = MLPPolicy(policy_path or POLICY_DIR / f"{kind}_walk.npz")
@@ -91,9 +95,9 @@ class RLWalker(TrotController):
         jq, jv = self.d.qpos[self.qa].copy(), v[self.da].copy()
         if self.realistic:                     # IMU and joint encoder noise
             u = lambda k: self.rng.uniform(-1, 1, k)
-            angvel += NOISE.ang_vel * u(3)
+            angvel += NOISE.ang_vel * u(3) + self.gyro_bias
             grav = grav + NOISE.gravity * u(3)
-            jq += NOISE.joint_pos * u(12)
+            jq += NOISE.joint_pos * u(12) + self.enc_bias
             jv += NOISE.joint_vel * u(12)
         ph = 2 * np.pi * self.gphase
         return np.concatenate([

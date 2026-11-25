@@ -128,6 +128,12 @@ def main():
                   f"roll decel {roll(c):.2f} m/s^2 (no air {roll(c, air=False):.2f}, "
                   f"target {realism.SURFACES[surf].ball_rolling_decel}), "
                   f"drag at 8 m/s {kick(c):.2f} m/s^2 (target {0.5 * c.air_density * BALL.drag_coef * 3.1416 * BALL.radius ** 2 * 64 / BALL.mass:.2f}), air {c.air_density:.3f} kg/m^3")
+    for label, c in (("turf, rain", Conditions(surface="turf", wet=True)),
+                     ("turf, soft ball 0.6 bar", Conditions(surface="turf", ball_inflation=0.6e5)),
+                     ("turf, hard ball 1.1 bar", Conditions(surface="turf", ball_inflation=1.1e5))):
+        h, e = drop(c)
+        print(f"ball {label}: drop 2 m -> {h:.2f} m (e {e:.2f}), roll decel {roll(c, air=False):.2f} m/s^2, "
+              f"mass {c.ball_mass:.3f} kg, foot grip {c.foot_friction:.2f}")
     for kind in ("go2", "a2"):
         for part in ("thigh", "calf"):
             for soc in (1.0, 0.2):

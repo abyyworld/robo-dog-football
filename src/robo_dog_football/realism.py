@@ -131,6 +131,8 @@ class Surface:
     foot_friction: float    # Coulomb friction, rubber foot on the surface
     ball_rolling_decel: float  # m/s^2, ball rolling on the surface (no air)
     ball_restitution: float    # bounce of a correctly inflated ball dropped on the surface
+    bumps: float = 0.0      # m, std of ground height (smooth bumps about 0.5 m across)
+    sink: float = 0.0005    # m, how far a standing robot's foot presses into the surface
 
 
 # Ball roll: FIFA turf test, 4 to 10 m from a 1 m ramp (3.2 m/s) gives 0.5 to 1.3 m/s^2;
@@ -138,11 +140,22 @@ class Surface:
 # from 2 m (e 0.55 to 0.71). Indoor: ball on steel e 0.82 to 0.88 (FIFA ball test) as the
 # hard-floor proxy; indoor roll and all foot frictions on these surfaces are EST (Go2 foot
 # on tile measured 1.14, rubber on dry concrete 0.6 to 0.85).
+# Give underfoot: FIFA tests turf with the Artificial Athlete, vertical deformation about 4 to
+# 11 mm (about 8 mm typical); a robot foot is much lighter than the test mass, so the sink
+# targets here are smaller (EST). Bumps: no published planarity figure found, EST: well kept
+# turf is within a few mm, natural grass is lumpier.
 SURFACES = {
-    "turf": Surface(foot_friction=0.9, ball_rolling_decel=0.8, ball_restitution=0.63),
-    "grass": Surface(foot_friction=0.75, ball_rolling_decel=1.0, ball_restitution=0.6),
-    "indoor": Surface(foot_friction=1.0, ball_rolling_decel=0.3, ball_restitution=0.8),
+    "turf": Surface(foot_friction=0.9, ball_rolling_decel=0.8, ball_restitution=0.63,
+                    bumps=0.003, sink=0.004),
+    "grass": Surface(foot_friction=0.75, ball_rolling_decel=1.0, ball_restitution=0.6,
+                     bumps=0.006, sink=0.006),
+    "indoor": Surface(foot_friction=1.0, ball_rolling_decel=0.3, ball_restitution=0.8,
+                      bumps=0.0, sink=0.0005),
 }
+
+# Rain: wet rubber grips less (rubber on concrete 0.6 to 0.85 dry, 0.45 to 0.75 wet, so about
+# x0.8), a wet ball skids further on turf and bounces less, and soaks up some water (EST).
+WET = dict(foot_friction=0.8, rolling=0.75, restitution=-0.05, ball_mass=1.05)
 
 
 @dataclass(frozen=True)
@@ -177,6 +190,84 @@ class SensorNoise:
 
 NOISE = SensorNoise()
 
+# Per-robot offsets that stay fixed during a match: joint encoder calibration (mjlab uses
+# +/-0.015 rad) and gyro bias (EST).
+ENCODER_BIAS = 0.015    # rad
+GYRO_BIAS = 0.02        # rad/s
+
+# A fallen robot runs Unitree's recovery stand before it can play again (EST, about 3 s).
+RECOVERY_TIME = 3.0
+
+
+@dataclass(frozen=True)
+class Vision:
+    """What a robot can see. Ball: front camera only (Go2: 120 deg wide-angle, 1280x720; the
+    A2 is assumed the same), up to cam_range, hidden behind the other robot, position noise
+    growing with distance. Opponent: the 360 x 90 deg lidar (Go2 L1, 0.05 to 30 m; the A2 has
+    front and rear lidars), so always seen on this pitch."""
+    cam_fov: float = float(np.deg2rad(120.0))
+    cam_range: float = 8.0           # m, EST: a 22 cm ball is about 17 px wide at 8 m
+    ball_noise: float = 0.02         # m at 0 m
+    ball_noise_per_m: float = 0.015  # m per m of distance (EST, single-camera range error)
+    body_r: tuple = (0.18, 0.24)     # m, Go2 / A2 radius that hides the ball
+
+
+VISION = Vision()
+
+
+def ball_visible(own, yaw, ball, opp, opp_r):
+    """Vectorised: can a robot at own (..., 2) facing yaw see the ball past the opponent at opp
+    with radius opp_r? Returns (visible, distance)."""
+    rel = ball - own
+    d = np.linalg.norm(rel, axis=-1) + 1e-9
+    ang = np.arctan2(rel[..., 1], rel[..., 0]) - yaw
+    ang = (ang + np.pi) % (2 * np.pi) - np.pi
+    in_view = (np.abs(ang) < VISION.cam_fov / 2) & (d < VISION.cam_range)
+    ro = opp - own
+    t = np.sum(ro * rel, -1) / d                    # opponent's distance along the sight line
+    perp = np.abs(ro[..., 0] * rel[..., 1] - ro[..., 1] * rel[..., 0]) / d
+    blocked = (t > 0) & (t < d - 0.1) & (perp < opp_r)
+    return in_view & ~blocked, d
+
+
+class BallTracker:
+    """Each robot's belief about the ball. Seen: the noisy detection. Not seen: the last
+    estimate keeps rolling and slowing down. Also tracks the time since it was last seen."""
+
+    def __init__(self, shape, rng):
+        self.rng = rng
+        self.pos = np.zeros(tuple(shape) + (2,))
+        self.vel = np.zeros(tuple(shape) + (2,))
+        self.since = np.zeros(shape)
+        self.seen = np.ones(shape, dtype=bool)
+
+    def reset(self, idx, ball_xy):
+        self.pos[idx] = ball_xy
+        self.vel[idx] = 0
+        self.since[idx] = 0
+        self.seen[idx] = True
+
+    def update(self, visible, dist, ball, bvel, dt, decel=0.8, side=None):
+        """visible, dist: (n,); ball, bvel: (n, 2) as the camera saw them. side: update only
+        trackers [:, side] (for (n, 2) trackers), else all."""
+        sl = (slice(None),) if side is None else (slice(None), side)
+        g = self.rng.normal
+        sd = (VISION.ball_noise + VISION.ball_noise_per_m * dist)[..., None]
+        meas = ball + g(0, 1, ball.shape) * sd
+        mvel = bvel + g(0, 1, bvel.shape) * (NOISE.ball_vel + sd)
+        pos, vel = self.pos[sl], self.vel[sl]
+        sp = np.linalg.norm(vel, axis=-1, keepdims=True) + 1e-9
+        dec = np.reshape(decel, (-1, 1)) if np.ndim(decel) else decel
+        rolled = vel * np.clip(sp - dec * dt, 0, None) / sp
+        self.pos[sl] = np.where(visible[..., None], meas, pos + vel * dt)
+        self.vel[sl] = np.where(visible[..., None], mvel, rolled)
+        self.since[sl] = np.where(visible, 0.0, self.since[sl] + dt)
+        self.seen[sl] = visible
+
+    def features(self):
+        """(seen now, time since seen / 3 s capped at 1), appended to the player observation."""
+        return np.stack([self.seen.astype(float), np.minimum(self.since / 3.0, 1.0)], -1)
+
 
 # ---------------------------------------------------------------------------
 # Match conditions
@@ -188,6 +279,21 @@ class Conditions:
     wind: tuple = (0.0, 0.0)        # m/s, world x and y
     surface: str = "turf"
     soc: dict = field(default_factory=lambda: {"go2": 0.9, "a2": 0.9})
+    wet: bool = False
+    ball_inflation: float = BALL.gauge_pressure   # Pa gauge, pumped at 20 C (0.6 to 1.1 bar legal)
+    seed: int = 0                                 # for the ground bumps
+
+    @property
+    def foot_friction(self):
+        return SURFACES[self.surface].foot_friction * (WET["foot_friction"] if self.wet else 1.0)
+
+    @property
+    def rolling_decel(self):
+        return SURFACES[self.surface].ball_rolling_decel * (WET["rolling"] if self.wet else 1.0)
+
+    @property
+    def ball_mass(self):
+        return BALL.mass * (WET["ball_mass"] if self.wet else 1.0)
 
     @property
     def air_density(self):
@@ -205,7 +311,7 @@ class Conditions:
 
     def ball_gauge_pressure(self, inflated_at=20.0):
         """Gas law: a ball pumped to spec at inflated_at C, then taken to air_temp."""
-        p_abs = (BALL.gauge_pressure + P_SEA) * (self.air_temp + 273.15) / (inflated_at + 273.15)
+        p_abs = (self.ball_inflation + P_SEA) * (self.air_temp + 273.15) / (inflated_at + 273.15)
         return p_abs - self.pressure
 
     def ball_restitution(self):
@@ -215,7 +321,8 @@ class Conditions:
         e0 = SURFACES[self.surface].ball_restitution
         dp = (self.ball_gauge_pressure() - BALL.gauge_pressure) / 1e5
         dt = float(np.clip(self.air_temp - 20.0, -25.0, 15.0))
-        return float(np.clip(e0 + 0.1 * dp + 0.004 * dt * (dt < 0), 0.3, 0.95))
+        wet = WET["restitution"] if self.wet else 0.0
+        return float(np.clip(e0 + 0.1 * dp + 0.004 * dt * (dt < 0) + wet, 0.3, 0.95))
 
 
 def random_conditions(rng):
@@ -225,6 +332,9 @@ def random_conditions(rng):
         wind=tuple(rng.normal(0, 1.5, 2).tolist()),
         surface=str(rng.choice(list(SURFACES))),
         soc={"go2": float(rng.uniform(0.2, 1.0)), "a2": float(rng.uniform(0.2, 1.0))},
+        wet=bool(rng.random() < 0.25),
+        ball_inflation=float(rng.uniform(0.6e5, 1.1e5)),
+        seed=int(rng.integers(1 << 30)),
     )
 
 
@@ -282,8 +392,56 @@ def set_joints(spec, kind):
         base.mass += EXTRA_BASE_MASS[kind]
 
 
-def foot_friction_scale(kind, cond):
-    return SURFACES[cond.surface].foot_friction
+def set_feet(spec, cond, kind):
+    """Foot grip and give of the pitch surface (feet have contact priority over the floor).
+
+    The Go2 model's feet (MuJoCo Menagerie) are already soft: a standing Go2 sinks about 13 mm,
+    which covers rubber plus surface give. The A2's feet are stiff (about 1.7 mm), so the
+    surface's give is added by softening the contact; sink grows about with timeconst^2
+    (measured: 1.7, 3.7 and 6.6 mm at 0.02, 0.03 and 0.04 s)."""
+    s = SURFACES[cond.surface]
+    for g in spec.geoms:
+        if g.classname.name == "foot":
+            g.friction = [cond.foot_friction, g.friction[1], g.friction[2]]
+            if kind == "a2":
+                g.solref = [0.02 * float(np.sqrt((A2_SINK + s.sink) / A2_SINK)), 1.0]
+
+
+A2_SINK = 0.0017   # m, standing A2 foot sink with MuJoCo's default contact (measured)
+
+
+def add_ground(spec, cond, half=(5.0, 3.5), res=0.05, name="floor"):
+    """Ground: a height field with smooth random bumps (std from the surface) over the given
+    area, inside a flat plane. Returns the highest bump."""
+    amp = SURFACES[cond.surface].bumps
+    mu = cond.foot_friction
+    plane = dict(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05], friction=[mu, 0.01, 0.005],
+                 condim=3)
+    if amp <= 0:
+        spec.worldbody.add_geom(name=name, **plane)
+        return 0.0
+    rng = np.random.default_rng(cond.seed)
+    nx, ny = int(2 * half[0] / res) + 1, int(2 * half[1] / res) + 1
+    z = rng.normal(0, 1, (ny, nx))
+    k = max(int(0.25 / res), 1)                 # Gaussian smoothing, bumps about 0.5 m across
+    x = np.arange(-3 * k, 3 * k + 1)
+    w = np.exp(-0.5 * (x / k) ** 2)
+    w /= w.sum()
+    z = np.apply_along_axis(lambda r: np.convolve(r, w, "same"), 1, z)
+    z = np.apply_along_axis(lambda c: np.convolve(c, w, "same"), 0, z)
+    z = z / (z.std() + 1e-12) * amp
+    fx = np.clip(np.minimum(np.arange(nx), nx - 1 - np.arange(nx)) / (3 * k), 0, 1)
+    fy = np.clip(np.minimum(np.arange(ny), ny - 1 - np.arange(ny)) / (3 * k), 0, 1)
+    z *= np.outer(fy, fx)                       # meet the flat plane at the edges
+    zmin, zmax = float(z.min()), float(z.max())
+    top = max(zmax - zmin, 1e-4)
+    hf = spec.add_hfield(name=f"{name}_bumps", size=[half[0], half[1], top, 0.05],
+                         nrow=ny, ncol=nx, userdata=((z - zmin) / top).ravel().tolist())
+    spec.worldbody.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_HFIELD, hfieldname=hf.name,
+                            pos=[0, 0, zmin], friction=[mu, 0.01, 0.005], condim=3)
+    outer = dict(plane, pos=[0, 0, zmin - 0.002])     # below the deepest dip
+    spec.worldbody.add_geom(name=f"{name}_outer", **outer)
+    return zmax
 
 
 def set_world(spec, cond):
@@ -301,22 +459,22 @@ def ball_contact(cond):
     Bounce: solref (-stiffness, -damping); damping chosen for the target restitution with a
     mass-spring-damper contact: e = exp(-zeta pi / sqrt(1 - zeta^2)).
     """
-    s = SURFACES[cond.surface]
-    mu_r = s.ball_rolling_decel * BALL.radius * (1 + 2.0 / 3.0) / G
+    mu_r = cond.rolling_decel * BALL.radius * (1 + 2.0 / 3.0) / G
     e = cond.ball_restitution()
     ln = np.log(e)
     zeta = -ln / np.sqrt(np.pi ** 2 + ln ** 2)
     # contact stiffness scales with gauge pressure; 2e4 N/m per kg at 0.8 bar
     k = 4.0e4 * max(cond.ball_gauge_pressure(), 0.2e5) / BALL.gauge_pressure
     b = 2 * zeta * np.sqrt(k)
-    return dict(friction=[0.6, 0.005, mu_r], solref=[-k, -b])
+    slide = 0.6 * (WET["foot_friction"] if cond.wet else 1.0)
+    return dict(friction=[slide, 0.005, mu_r], solref=[-k, -b])
 
 
 def make_ball_geom(geom, cond):
     """Configure a sphere geom as the match ball (hollow shell, air drag, Magnus lift)."""
     c = ball_contact(cond)
     geom.size = [BALL.radius, 0, 0]
-    geom.mass = BALL.mass
+    geom.mass = cond.ball_mass
     geom.condim = 6
     geom.priority = 2
     geom.friction = c["friction"]
@@ -354,6 +512,7 @@ class PowerTracker:
         self.actadr = m.actuator_actadr[self.acts]
         self.K = m.actuator_gainprm[self.acts, 1].copy()
         self.R = m.actuator_gainprm[self.acts, 0].copy()
+        self.C = m.actuator_dynprm[self.acts, 3].copy()           # J/K, motor heat capacity
         mot = [MOTORS[kind][_part(m.actuator(i).name)] for i in self.acts]
         self.t_max = np.array([x.max_temp for x in mot])
         self.t_cut = np.array([x.cutoff_temp for x in mot])
@@ -377,6 +536,11 @@ class PowerTracker:
         w = d.qvel[self.dofs]
         i = tau / self.K
         p = self.R * i ** 2 + tau * w
+        # heat besides copper loss, into the same motor: joint dry friction and damping
+        # (gearbox and bearings) and about 3 % driver loss (EST)
+        extra = (m.dof_frictionloss[self.dofs] * np.abs(w) + m.dof_damping[self.dofs] * w ** 2
+                 + 0.03 * np.abs(p))
+        d.act[self.actadr] += extra * dt / self.C
         p_tot = float(np.sum(np.where(p > 0, p, self.bat.regen_eff * p))) + self.bat.idle_power
         ocv = self.bat.ocv(self.soc, self.cond.air_temp)
         r_int = self.bat.resistance(self.cond.air_temp)

@@ -9,7 +9,7 @@ does not rely on one exact contact model.
 
 import numpy as np
 
-from ..realism import BALL, NOISE
+from ..realism import BALL, NOISE, VISION, BallTracker, ball_visible
 from ..scene import BALL_RADIUS, GOAL_HALF_WIDTH, HALF_LENGTH, HALF_WIDTH
 
 L, W, G, RB = HALF_LENGTH, HALF_WIDTH, GOAL_HALF_WIDTH, BALL_RADIUS
@@ -29,7 +29,7 @@ DISCS = [
 ]
 DISCS = np.stack(DISCS)                     # (2 kinds, 5, 3)
 
-OBS_DIM = 28
+OBS_DIM = 30   # 28 game-state numbers + (ball seen now, time since seen)
 ACT_DIM = 3
 
 
@@ -75,6 +75,7 @@ class Soccer2D:
         self.seen_vel = np.zeros((n, 2, 2))
         self.seen_ball = np.zeros((n, 2))
         self.seen_bvel = np.zeros((n, 2))
+        self.track = BallTracker((n, 2), self.rng)   # each robot's belief about the ball
         self.tau = np.ones(n)
         self.score = np.zeros((n, 2))
         self.reset(np.arange(n))
@@ -116,6 +117,7 @@ class Soccer2D:
         self.tau[idx] = r.uniform(0.08, 0.2, k)
         self.score[idx] = 0
         self._snapshot(idx)
+        self.track.reset(idx, self.ball[idx][:, None, :])
 
     # ---- observations ---------------------------------------------------
     def _snapshot(self, idx=slice(None)):
@@ -140,8 +142,7 @@ class Soccer2D:
             opp = self.seen_pos[:, op] + g(0, NOISE.opp_pos, (n, 2))
             yop = self.seen_yaw[:, op] + g(0, NOISE.opp_yaw, n)
             vo_w = self.seen_vel[:, op] + g(0, NOISE.ball_vel, (n, 2))
-            ball = self.seen_ball + g(0, NOISE.ball_pos, (n, 2))
-            bvel = self.seen_bvel + g(0, NOISE.ball_vel, (n, 2))
+            ball, bvel = self.track.pos[:, me], self.track.vel[:, me]
         else:
             own, yme, opp, yop = self.pos[:, me], self.yaw[:, me], self.pos[:, op], self.yaw[:, op]
             vo_w = to_world(self.vb[:, op, :2], self.yaw[:, op])
@@ -164,8 +165,17 @@ class Soccer2D:
             rel(np.broadcast_to(goal, (n, 2))), rel(np.broadcast_to(own, (n, 2))),
             self.kind[:, me:me + 1].astype(float), self.kind[:, op:op + 1].astype(float),
             self.last_act[:, me],
+            self.track.features()[:, me] if self.realistic else np.tile([1.0, 0.0], (n, 1)),
         ], 1)
         return obs.astype(np.float32)
+
+    def update_vision(self):
+        """Each robot's camera looks at the 0.1 s old snapshot: can it see the ball?"""
+        for s in (0, 1):
+            o = 1 - s
+            vis, dist = ball_visible(self.seen_pos[:, s], self.seen_yaw[:, s], self.seen_ball,
+                                     self.seen_pos[:, o], np.array(VISION.body_r)[self.kind[:, o]])
+            self.track.update(vis, dist, self.seen_ball, self.seen_bvel, self.dt, self.ball_dec, side=s)
 
     # ---- dynamics -------------------------------------------------------
     def _command(self, act, side):
@@ -244,6 +254,8 @@ class Soccer2D:
             self.ball[:, 0] = np.clip(self.ball[:, 0], -L - 0.5, L + 0.5)
 
         self._snapshot()
+        if self.realistic:
+            self.update_vision()
         self.steps += 1
         d_new = np.linalg.norm(self.ball[:, None] - self.pos, axis=-1)
         rew = np.zeros((n, 2))
@@ -267,8 +279,8 @@ def scripted_actions(env: Soccer2D, side, mode):
     sgn = 1.0 if side == 0 else -1.0
     p = env.pos[:, side] * sgn
     yaw = env.yaw[:, side] + (0 if side == 0 else np.pi)
-    if getattr(env, "realistic", False):     # 2D sim: the same delayed camera view
-        ball, bvel = env.seen_ball, env.seen_bvel
+    if getattr(env, "realistic", False):     # the same limited camera view as the learner
+        ball, bvel = env.track.pos[:, side], env.track.vel[:, side]
     else:
         ball, bvel = env.ball, env.bvel
     b = ball * sgn + 0.35 * bvel * sgn
@@ -307,4 +319,10 @@ def scripted_actions(env: Soccer2D, side, mode):
     vw *= np.clip(1.2 - np.abs(herr) / 1.5, 0.3, 1.0)[:, None]
     vb = to_body(vw, yaw)
     vx = np.where(vb[:, 0] > 0, vb[:, 0] / MAX_FWD[kind], vb[:, 0] / MAX_BACK)
-    return np.stack([vx, vb[:, 1] / MAX_SIDE, 3.0 * herr / MAX_YAW], -1).clip(-1, 1)
+    act = np.stack([vx, vb[:, 1] / MAX_SIDE, 3.0 * herr / MAX_YAW], -1).clip(-1, 1)
+    if getattr(env, "realistic", False):
+        # lost the ball for over a second: stop and turn to look for it
+        lost = env.track.since[:, side] > 1.0
+        act[lost] = [0.0, 0.0, 0.6]
+    return act
+

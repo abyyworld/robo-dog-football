@@ -39,10 +39,7 @@ def prepare_robot(spec: mujoco.MjSpec, kind: str, cond: Conditions, actuation: s
     feet with the friction of the pitch surface."""
     realism.set_motors(spec, kind, "pd" if actuation == "pd" else "torque", cond, gains, **motor_kw)
     realism.set_joints(spec, kind)
-    mu = realism.SURFACES[cond.surface].foot_friction
-    for g in spec.geoms:
-        if g.classname.name == "foot":
-            g.friction = [mu, g.friction[1], g.friction[2]]
+    realism.set_feet(spec, cond, kind)
 
 
 def _add_jersey(body: mujoco.MjsBody, kind: str, colour) -> None:
@@ -95,21 +92,25 @@ def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep
     wb = spec.worldbody
     wb.add_light(pos=[0, 0, 6], dir=[0, 0, -1], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL, castshadow=True,
                  diffuse=[0.6, 0.6, 0.6])
-    wb.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[12, 12, 0.1],
-                material="grass", friction=[realism.SURFACES[cond.surface].foot_friction, 0.01, 0.005],
-                condim=3)
+    # ground with the bumps and grip of the surface (realism.add_ground)
+    zmax = realism.add_ground(spec, cond, half=(HALF_LENGTH + 0.6, HALF_WIDTH + 0.2))
+    for g in spec.geoms:
+        if g.name.startswith("floor"):
+            g.material = "grass"
+            g.group = 0
 
     white = [0.95, 0.95, 0.95, 1]
     line = dict(type=mujoco.mjtGeom.mjGEOM_BOX, rgba=white, contype=0, conaffinity=0, group=1)
-    L, W, h = HALF_LENGTH, HALF_WIDTH, 0.0005
+    # lines are visual only; make them tall enough to show above the bumps
+    L, W, h = HALF_LENGTH, HALF_WIDTH, zmax + 0.0005
     for y in (-W, W):  # touchlines
-        wb.add_geom(size=[L, 0.03, h], pos=[0, y, h], **line)
+        wb.add_geom(size=[L, 0.03, h], pos=[0, y, 0], **line)
     for x in (-L, L):  # goal lines
-        wb.add_geom(size=[0.03, W, h], pos=[x, 0, h], **line)
-    wb.add_geom(size=[0.03, W, h], pos=[0, 0, h], **line)  # halfway line
-    wb.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.7, h], pos=[0, 0, h * 0.5],
+        wb.add_geom(size=[0.03, W, h], pos=[x, 0, 0], **line)
+    wb.add_geom(size=[0.03, W, h], pos=[0, 0, 0], **line)  # halfway line
+    wb.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.7, h], pos=[0, 0, 0],
                 rgba=white, contype=0, conaffinity=0, group=1)
-    wb.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.66, h * 2], pos=[0, 0, h],
+    wb.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.66, h + 0.0005], pos=[0, 0, 0],
                 rgba=[0.15, 0.45, 0.19, 1], contype=0, conaffinity=0, group=1)
 
     board = dict(type=mujoco.mjtGeom.mjGEOM_BOX, rgba=[0.9, 0.9, 0.92, 1],

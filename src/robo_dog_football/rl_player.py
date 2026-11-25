@@ -48,6 +48,7 @@ class RLPlayer:
             rel(po), [np.sin(yawo_m - yaw_m), np.cos(yawo_m - yaw_m)], to_body(vo_world[None], yy)[0],
             rel(np.array([L, 0.0])), rel(np.array([-L, 0.0])),
             [kinds[s], kinds[o]], self.last_act,
+            match.track.features()[0, s] if match.realistic else [1.0, 0.0],
         ]).astype(np.float32)
 
     def act_match(self, match, dt):

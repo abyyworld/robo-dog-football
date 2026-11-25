@@ -13,7 +13,7 @@ from mujoco import rollout
 
 from .. import realism, scene
 from ..gait import CONFIGS as GAIT
-from ..realism import NOISE, Conditions
+from ..realism import ENCODER_BIAS, GYRO_BIAS, NOISE, Conditions
 from .reference import reference_q, stance_mask
 
 LEG_ORDER = ("FL", "FR", "RL", "RR")
@@ -57,9 +57,8 @@ def build_model(kind: str, kp: float, kd: float, sim_dt: float, cond: Conditions
     spec.option.impratio = 10
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     realism.set_world(spec, cond)
-    mu = realism.SURFACES[cond.surface].foot_friction
-    spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05],
-                            friction=[mu, 0.01, 0.005])
+    # bumpy ground over a 16 m x 16 m area (flat beyond); bumps scaled for training
+    realism.add_ground(spec, cond, half=(8.0, 8.0), res=0.08)
     scene.prepare_robot(spec, kind, cond, "pd", (kp, kd), **motor_kw)
     for leg in LEG_ORDER:
         calf = spec.body(f"{leg}_calf")
@@ -160,6 +159,8 @@ class WalkEnv:
             self.variants.append(mv)
         self.models = [self.variants[i % nvar] for i in range(n)]
         self.delay = np.zeros(n, dtype=int)
+        self.enc_bias = np.zeros((n, 12))
+        self.gyro_bias = np.zeros((n, 3))
         self.st_out = np.zeros((n, c.decimation, self.nstate))
         self.sens_out = np.zeros((n, c.decimation, m.nsensordata))
         self.state = np.tile(self.state0, (n, 1))
@@ -213,6 +214,8 @@ class WalkEnv:
             s[:, self.ao:] = self.rng.uniform(0, 40, (len(idx), self.m.na))
             self.state[idx] = s
             self.delay[idx] = self.rng.integers(1, 9, len(idx))
+            self.enc_bias[idx] = self.rng.uniform(-ENCODER_BIAS, ENCODER_BIAS, (len(idx), 12))
+            self.gyro_bias[idx] = self.rng.uniform(-GYRO_BIAS, GYRO_BIAS, (len(idx), 3))
         self._sample_cmd(idx)
         self.cmd_s[idx] = 0.0
 
@@ -231,9 +234,9 @@ class WalkEnv:
         if self.realistic:                     # IMU and encoder noise
             u = lambda *sh: self.rng.uniform(-1, 1, sh)
             n = len(q)
-            angvel = angvel + NOISE.ang_vel * u(n, 3)
+            angvel = angvel + NOISE.ang_vel * u(n, 3) + self.gyro_bias
             grav = grav + NOISE.gravity * u(n, 3)
-            jq = jq + NOISE.joint_pos * u(n, 12)
+            jq = jq + NOISE.joint_pos * u(n, 12) + self.enc_bias
             jv = jv + NOISE.joint_vel * u(n, 12)
         ph = 2 * np.pi * self.phase
         return np.concatenate([

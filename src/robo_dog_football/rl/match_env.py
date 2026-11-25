@@ -11,7 +11,8 @@ from mujoco import rollout
 
 from .. import realism, scene
 from ..gait import CONFIGS as GAIT
-from ..realism import NOISE, Conditions
+from ..realism import (ENCODER_BIAS, GYRO_BIAS, NOISE, RECOVERY_TIME, VISION, BallTracker,
+                       Conditions, ball_visible)
 from ..rl_walker import POLICY_DIR
 from .reference import reference_q
 from .soccer2d import MAX_BACK, MAX_FWD, MAX_SIDE, MAX_YAW, to_body, to_world
@@ -32,6 +33,7 @@ class BatchMLP:
         self.layers = [(z[f"w{i}"], z[f"b{i}"]) for i in range(n)]
 
     def __call__(self, x):
+        x = x[..., :len(self.mean)]       # older players were trained without the last inputs
         x = np.clip((x - self.mean) / self.std, -5, 5)
         for i, (w, b) in enumerate(self.layers):
             x = x @ w.T + b
@@ -66,6 +68,10 @@ class MatchEnv:
         assert self.nstate == 1 + m.nq + m.nv + m.na
         self.qo, self.vo, self.ao = 1, 1 + m.nq, 1 + m.nq + m.nv
         self.delay = np.zeros((n, 2), dtype=int)
+        self.track = BallTracker((n, 2), self.rng)     # each robot's belief about the ball
+        self.down = np.zeros((n, 2))                     # seconds left of a fall recovery
+        self.enc_bias = np.zeros((n, 2, 12))
+        self.gyro_bias = np.zeros((n, 2, 3))
         self.walkers = [BatchMLP(POLICY_DIR / f"{k}_walk.npz") for k in KINDS]
         self.free_q, self.free_v, self.jq, self.jv, self.act = [], [], [], [], []
         for prefix, kind in zip(("home/", "away/"), KINDS):
@@ -187,7 +193,11 @@ class MatchEnv:
         if self.realistic:
             self.state[np.ix_(idx, np.arange(self.ao, self.nstate))] = r.uniform(0, 30, (k, self.m.na))
             self.delay[idx] = r.integers(1, 9, (k, 2))
+            self.enc_bias[idx] = r.uniform(-ENCODER_BIAS, ENCODER_BIAS, (k, 2, 12))
+            self.gyro_bias[idx] = r.uniform(-GYRO_BIAS, GYRO_BIAS, (k, 2, 3))
         self._snapshot(idx)
+        self.track.reset(idx, self.ball()[0][idx, None, :2])
+        self.down[idx] = 0
         self.last_pact[idx] = 0
         self.steps[idx] = 0
         self.falls[idx] = 0
@@ -224,8 +234,7 @@ class MatchEnv:
             po_w = self.seen_pos[:, op] + g(0, NOISE.opp_pos, (n, 2))
             yop = self.seen_yaw[:, op] + g(0, NOISE.opp_yaw, n)
             vo_w = self.seen_vel[:, op] + g(0, NOISE.ball_vel, (n, 2))
-            b = self.seen_ball + g(0, NOISE.ball_pos, (n, 2))
-            bv = self.seen_bvel + g(0, NOISE.ball_vel, (n, 2))
+            b, bv = self.track.pos[:, me], self.track.vel[:, me]
         else:
             own, yme, po_w, yop = pos[:, me], yaw[:, me], pos[:, op], yaw[:, op]
             vo_w = to_world(vel[:, op, :2], yaw[:, op])
@@ -249,6 +258,7 @@ class MatchEnv:
             rel(goal), rel(own),
             self.kind[:, me:me + 1].astype(float), self.kind[:, op:op + 1].astype(float),
             self.last_pact[:, me],
+            self.track.features()[:, me] if self.realistic else np.tile([1.0, 0.0], (n, 1)),
         ], 1).astype(np.float32)
 
     def as_soccer2d(self):
@@ -264,8 +274,7 @@ class MatchEnv:
             g = self.rng.normal
             v.pos = v.pos.copy()
             v.pos[:, :] += g(0, NOISE.self_pos, v.pos.shape)
-            v.ball = self.seen_ball + g(0, NOISE.ball_pos, (self.n, 2))
-            v.bvel = self.seen_bvel + g(0, NOISE.ball_vel, (self.n, 2))
+            v.realistic, v.track = True, self.track
         v.kind = self.kind
         return v
 
@@ -278,9 +287,9 @@ class MatchEnv:
         jq, jv = s[:, self.qo + self.jq[r]], s[:, self.vo + self.jv[r]]
         if self.realistic:
             u = lambda *sh: self.rng.uniform(-1, 1, sh)
-            ang = ang + NOISE.ang_vel * u(self.n, 3)
+            ang = ang + NOISE.ang_vel * u(self.n, 3) + self.gyro_bias[:, r]
             grav = grav + NOISE.gravity * u(self.n, 3)
-            jq = jq + NOISE.joint_pos * u(self.n, 12)
+            jq = jq + NOISE.joint_pos * u(self.n, 12) + self.enc_bias[:, r]
             jv = jv + NOISE.joint_vel * u(self.n, 12)
         ph = 2 * np.pi * self.phase[:, r]
         return np.concatenate([
@@ -311,8 +320,10 @@ class MatchEnv:
         wdt = self.sim_dt * self.sub
         for _ in range(self.wsteps):
             for r in range(2):
-                dv = np.clip(self.cmd[:, r] - self.cmd_s[:, r], -2.0 * wdt, 2.0 * wdt)
-                dv[:, 2] = np.clip(self.cmd[:, r, 2] - self.cmd_s[:, r, 2], -6 * wdt, 6 * wdt)
+                # a robot getting up after a fall stands still
+                tgt = np.where((self.down[:, r] > 0)[:, None], 0.0, self.cmd[:, r])
+                dv = np.clip(tgt - self.cmd_s[:, r], -2.0 * wdt, 2.0 * wdt)
+                dv[:, 2] = np.clip(tgt[:, 2] - self.cmd_s[:, r, 2], -6 * wdt, 6 * wdt)
                 self.cmd_s[:, r] += dv
                 a = np.clip(self.walkers[r](self._walker_obs(r)), -5, 5)
                 prev, prev2 = self.wact[:, r].copy(), self.wact2[:, r].copy()
@@ -342,13 +353,24 @@ class MatchEnv:
                 f = np.nonzero(g[:, 2] > -0.5)[0]
                 if len(f):
                     fell[f, r] = True
+                    if self.realistic:
+                        self.down[f, r] = RECOVERY_TIME
                     self._place_robot(f, r, pos[f, r, 0], pos[f, r, 1], yaw[f, r])
             out = (np.abs(b[:, 1]) > W + 0.3) | (b[:, 2] > 1.5) | (np.abs(b[:, 0]) > L + 0.8)
             o = np.nonzero(out & (goal == 0))[0]
             if len(o):
                 self.place_ball(o, np.zeros(len(o)), self.rng.uniform(-0.5, 0.5, len(o)))
 
+            self.down = np.maximum(self.down - wdt, 0.0)
         self._snapshot()
+        if self.realistic:
+            body_r = np.array(VISION.body_r)
+            for s in (0, 1):
+                o = 1 - s
+                vis, dist = ball_visible(self.seen_pos[:, s], self.seen_yaw[:, s], self.seen_ball,
+                                         self.seen_pos[:, o], body_r[self.kind[:, o]])
+                dec = np.array([c.rolling_decel for c in self.conds])[np.arange(n) % len(self.conds)]
+                self.track.update(vis, dist, self.seen_ball, self.seen_bvel, self.player_dt, dec, side=s)
         self.steps += 1
         self.falls += fell.sum(1)
         b = self.ball()[0]

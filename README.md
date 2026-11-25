@@ -4,7 +4,7 @@ Two robot dogs play 1v1 football in MuJoCo: a Unitree **Go2** (blue) against a U
 They are the same two models as our real robots, so the code is laid out to move onto them later.
 
 Videos:
-- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, turf, sensor noise, delays, camera lag), RL player on the Go2 vs hand-written player on the A2, 12 C with 2 m/s wind
+- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, bumpy turf, sensor noise and offsets, delays, limited camera view), RL player on the Go2 vs hand-written player on the A2, 14 C with 2 m/s wind
 - [videos/match_selfplay.mp4](videos/match_selfplay.mp4): RL player (self-play, fine-tuned in full physics) on the Go2 vs hand-written player on the A2, both on RL walking
 - [videos/match_rl.mp4](videos/match_rl.mp4): hand-written players on RL walking
 - [videos/match_scripted.mp4](videos/match_scripted.mp4): first version, everything hand-written
@@ -24,7 +24,7 @@ uv run python scripts/push_test.py --walker rl --push 1.6                 # shov
 uv run robo-dog-football --home-player rl --seconds 28 --seed 4 --out videos/match_selfplay.mp4
 uv run python scripts/eval_player.py --matches 8 --seconds 60             # RL player vs hand-written
 uv run python scripts/eval_player_batch.py                                # same, 256 matches at once
-uv run robo-dog-football --home-player rl --seconds 30 --seed 6 --temp 12 --wind 2 0 --out videos/match_realistic.mp4
+uv run robo-dog-football --home-player rl --seconds 30 --seed 8 --temp 14 --wind 2 0 --out videos/match_realistic.mp4
 uv run python scripts/check_realism.py                                    # physics models vs their target numbers
 uv run python scripts/fit_power.py                                        # power draw vs the real robots
 ```
@@ -71,13 +71,18 @@ prints each model next to its target.
 | Motor torque and speed | MuJoCo 4 DC motor actuator: torque capped by the current limit and by back-EMF against the battery voltage, so torque falls off near top speed | Go2 hip/thigh 23.7 N m, 30.1 rad/s; calf 45.43 N m, 15.7 rad/s (Unitree URDF; GO-M8010-6 motor: 30 rad/s at 24 V). A2 hip/thigh 120 N m, 22 rad/s; calf 180 N m, 14.7 rad/s (Unitree A2 URDF) |
 | Motor losses | Copper loss R I^2 from a Go2 motor teardown (0.44 ohm line resistance, Kt 0.26 N m/A, 6.33:1 gear): R = 0.077 ohm at the joint. A2: EST, scaled from the Go2 motor | simplexitypd.com Go2 motor teardown |
 | Joint friction and rotor inertia | Go2: damping 0.1, dry friction 0.2 N m, armature 0.01 / 0.02 (calf), from Unitree's own model and RL repo. MuJoCo Menagerie's Go2 has damping 2.0, 20x higher, which wasted a lot of power | unitree_mujoco, unitree_rl_mjlab |
-| Motor heat | Winding temperature per motor (first-order thermal model, air temperature as the sink). The driver derates torque from 75 C and stops at 85 C | Go2-W runs stopped near 85 C after 26 to 36 min (arXiv 2606.21387); heat capacity EST from the 0.53 kg motor |
+| Motor heat | Temperature per motor (first-order thermal model, air temperature as the sink), heated by copper loss, joint friction and damping (gearbox, bearings) and driver loss. The driver derates torque from 75 C and stops at 85 C | Go2-W runs stopped near 85 C after 26 to 36 min (arXiv 2606.21387); heat capacity EST from the 0.53 kg motor |
 | Battery | Voltage falls with charge and in the cold, sags under load, and sets the motors' top speed. Charge drains with every joule used | Go2: 33.6 V full, 28 V empty, 236.8 Wh (unitree.com/go2). A2: 50.4 V, 907.2 Wh (unitree.com/a2) |
 | Energy | Per joint R I^2 + tau w, braking power only partly recovered, plus the computer and sensors (idle draw EST) | Check against the real Go2: model 112 W standing and 143 W walking at 0.5 m/s, measured 119 W and 191 W (arXiv 2509.01765) |
 | Air | Density from temperature and pressure (gas law), viscosity from temperature, optional wind. Drag on the ball and the robots | Ball drag coefficient 0.5 below the drag crisis (Hong and Asai 2014); at 5 m/s drag slows the ball about 0.65 m/s^2 |
 | Ball | Size 5, 0.43 kg, hollow shell, spin lift (Magnus). Bounce follows inflation pressure, which follows the air temperature, and the cover loses bounce in the cold | IFAB Laws of the Game; FIFA ball test (2 m drop: 135 to 155 cm at 20 C, at least 125 cm at 5 C) |
 | Pitch surface | `turf`, `grass` or `indoor`: foot grip, ball rolling slowdown and ball bounce | FIFA turf: ball roll 4 to 10 m from a 1 m ramp (about 0.8 m/s^2), rebound 0.6 to 1.0 m from 2 m. Foot grip EST (Go2 foot on tile measured 1.14) |
-| Sensors | IMU and joint encoder noise, as used for Go2 sim-to-real (legged_gym, Isaac Lab, mjlab) | joint angle 0.01 rad, joint speed 1.5 rad/s, gyro 0.2 rad/s, gravity 0.05 |
+| Uneven, soft ground | Height field with smooth random bumps about 0.5 m across: 3 mm std on turf, 6 mm on grass, flat indoors (EST; 12 mm made grass lumpier than a playable pitch). The A2's stiff feet get the surface's give (4 to 6 mm, EST); the Go2 model's feet are already soft (13 mm) | FIFA turf vertical deformation about 4 to 11 mm under the Artificial Athlete |
+| Rain | `--wet`: foot grip x0.8, the ball skids further (rolling slowdown x0.75), bounces less and soaks up 5 % water (EST) | rubber on concrete 0.6 to 0.85 dry, 0.45 to 0.75 wet |
+| Ball pressure | `--ball-pressure` 0.6 to 1.1 bar (the legal range): softer ball, less bounce | IFAB Laws of the Game |
+| Sensors | IMU and joint encoder noise, as used for Go2 sim-to-real (legged_gym, Isaac Lab, mjlab), plus a fixed per-robot encoder calibration offset and gyro bias | joint angle 0.01 rad, joint speed 1.5 rad/s, gyro 0.2 rad/s, gravity 0.05; encoder offset up to 0.015 rad (mjlab); gyro bias 0.02 rad/s (EST) |
+| Vision | The ball is only seen by the front camera: 120 degree view, up to 8 m (EST), hidden when the other robot is in the way, position error growing with distance (2 cm + 1.5 cm per m, EST). The opponent is seen all round by lidar. When the ball is out of sight each robot keeps a guess (last sighting, rolling on and slowing down) and knows how long ago it saw it; the hand-written player turns to look for it after 1 s | Go2 front camera 120 degrees, 1280x720, and L1 lidar 360 x 90 degrees, 0.05 to 30 m ([unitree.com/go2](https://www.unitree.com/go2/), [RoboStore](https://robostore.com/blogs/news/go2-edu-robot-advanced-sensors-4d-lidar-and-ai-computing-power-for-true-autonomy)); the A2 has front and rear lidars |
+| Falls | A fallen robot stays out of play for 3 s while it gets up (Unitree recovery stand, EST) | |
 | Delays | 4 to 32 ms from policy to motors; the players see the ball and the opponent through a camera 0.1 s late, with 5 cm ball and 8 cm robot position noise, and know their own position to 3 cm | walk-these-ways and DribbleBot use 30 ms action lag; DribbleBot camera 20 to 60 ms; quadruped goalkeeper 80 to 100 ms and 5 cm ball noise |
 | Mass | A2 base +1.93 kg so the robot weighs the official 42 kg with batteries | unitree.com/a2 |
 
@@ -86,18 +91,27 @@ Set the conditions for a match:
 ```bash
 uv run robo-dog-football --home-player rl --temp 5 --surface grass --wind 3 0 --battery 0.3 0.9
 uv run robo-dog-football --pressure 850 --out ""      # high altitude (about 1500 m): thinner air
+uv run robo-dog-football --surface grass --wet --ball-pressure 0.6 --out ""   # rain, soft ball
 uv run robo-dog-football --ideal --out ""             # no noise, delays or camera limits
+uv run python scripts/long_match.py --minutes 10 --temp 30                    # battery and heat over a long game
 ```
 
-Training randomises all of this: every walking environment gets its own weather, surface,
-battery charge, motor strength and constant, PD gains, joint friction, payload and centre of
-mass, warm or cold motors and a control delay; every training match gets its own weather,
-surface, wind and batteries.
+Training randomises all of this: every walking environment gets its own weather, surface and
+bumps, rain, battery charge, motor strength and constant, PD gains, joint friction, payload
+and centre of mass, warm or cold motors, sensor offsets and a control delay; every training
+match gets its own weather, surface, rain, wind, ball pressure and batteries.
 
-Not modelled yet: motor heating from iron and gearbox losses (only copper loss), wet or
-uneven ground, a real camera image (the camera is modelled as delay plus noise), a ball
-going flat, and robot-to-robot radio delays. Unitree publishes no A2 motor or thermal data,
-so those A2 numbers are estimates.
+Still not modelled: a rendered camera image with a real ball detector (the camera is a
+view cone with occlusion, delay and noise), slopes and holes, mud, iron losses in the motor
+core, and gearbox backlash. The robots run their own computers, so there is no radio delay
+between them. Unitree publishes no A2 motor or thermal data, so those A2 numbers are
+estimates.
+
+A 10-minute match at 30 C (`scripts/long_match.py`): the Go2 used 35 Wh (15 % of its
+236.8 Wh battery, about 210 W average, so about 68 min of play per charge, inside Unitree's
+1 to 2 h) and the A2 55 Wh (6 % of 907 Wh, about 330 W). The hottest motors warmed from
+30 C to about 45 C, about 1.4 C per minute, so torque derating would start after roughly
+half an hour of continuous play; the real Go2-W stopped at 85 C after 26 to 36 min.
 
 Related work we compared against: DribbleBot (MIT, Go1 dribbling, size 3 ball, randomised
 ball drag and camera delay), the quadruped goalkeeper (Mini Cheetah), DexDribbler (Go1),
@@ -151,6 +165,14 @@ shoves up to 1.3 m/s (about 45 min in all, both robots at once). The old walkers
 
 The new walkers also use about half the power, because they no longer fight the old, too
 high joint damping and they learned under a power penalty.
+
+**Second round: bumpy ground and sensor offsets.** Both walkers were trained further on the
+bumpy, giving ground with fixed encoder and gyro offsets and delays up to 32 ms (A2: 550
+iterations, Go2: 700; the Go2's later rounds got noisier, so an earlier one is kept). In the
+hardest test (512 robots, every condition randomised including rain, low batteries, weak
+motors and 1.3 m/s shoves every 4 to 8 s): the A2 falls 0.012 times per robot-minute with
+tracking error 0.053; the Go2 0.16 times and 0.091. The small Go2 finds lumpy grass the
+hardest. On the match pitch with 1 m/s shoves both stayed up in 5 of 6 runs.
 
 ## Self-play player
 
@@ -211,10 +233,30 @@ Head to head the retrained player beats the previous one 108 - 74. It now plays 
 as the A2 as it does as the Go2. Goals are rarer than before: the ball slows down faster on
 turf, and the players see it 0.1 s late and with noise, like a real camera.
 
+**Second round: limited vision.** The player now gets two more inputs (ball in sight now,
+time since last seen) and has to keep track of a ball it cannot always see: 120 degree
+camera, hidden behind the other robot, worse at range. Its network was widened with zero
+weights for the new inputs (`scripts/expand_player_obs.py`), then trained 250 iterations of
+2D self-play and 150 of full-physics fine-tuning (iteration 100 kept). The hand-written
+player plays under the same vision limits and turns to look when it loses the ball. The
+robots see the ball about 80 % of the time.
+
+| With limited vision, bumpy ground, final walkers (vs the hand-written player) | Goals for - against | Goal share |
+|---|---|---|
+| Previous player (`player_real.npz`, no vision inputs) | 92 - 66 | 58% |
+| Vision-trained player (`player.npz`) | 110 - 52 | 68% |
+
+Head to head (before the last walker update) the vision-trained player beat the previous one
+124 - 70.
+
 ```bash
 uv run --group rl python scripts/train_walk.py --robot go2 --iters 400 --resume policies/go2_walk_ideal.pt --tag _real
 uv run --group rl python scripts/train_player.py --iters 150 --resume policies/player_2d.pt --tag _real
 uv run --group rl python scripts/finetune_player.py --iters 150 --init player_2d_real --tag _real
+uv run --group rl python scripts/expand_player_obs.py policies/player_2d_real.pt policies/player_2d_vis.pt
+uv run --group rl python scripts/train_player.py --iters 250 --resume policies/player_2d_vis.pt --tag _vis
+uv run --group rl python scripts/finetune_player.py --iters 150 --init player_2d_vis --tag _vis
+uv run python scripts/walk_batch_check.py --robot go2                    # walking under every condition
 ```
 
 ## Files

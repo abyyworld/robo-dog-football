@@ -13,7 +13,7 @@ import numpy as np
 from . import realism, scene
 from .gait import TrotController
 from .player import Player
-from .realism import NOISE, Conditions
+from .realism import NOISE, RECOVERY_TIME, VISION, BallTracker, Conditions, ball_visible
 
 NOSE = {"go2": 0.33, "a2": 0.42}
 NAMES = {"go2": "GO2", "a2": "A2"}
@@ -39,6 +39,8 @@ class Match:
                       realism.PowerTracker(self.m, "away/", away, self.cond)]
         # what each robot's camera saw, 50 Hz, for perception delay
         self.seen = deque(maxlen=50)
+        self.track = BallTracker((1, 2), self.rng)   # each robot's belief about the ball
+        self.down = [0.0, 0.0]                        # seconds left of a fall recovery
         speeds = [getattr(r, "wcfg", None) and r.wcfg.cmd_range[0][1] * 0.9 or r.cfg.max_v[0]
                   for r in self.robots]
         self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=speeds[0]),
@@ -65,6 +67,8 @@ class Match:
         self.robots[0].reset(-L * 0.45, self.rng.uniform(-0.6, 0.6), 0.0)
         self.robots[1].reset(L * 0.45, self.rng.uniform(-0.6, 0.6), np.pi)
         self.place_ball([0.0, self.rng.uniform(-0.3, 0.3)])
+        self.track.reset(slice(None), self.ball()[0][:2])
+        self.down = [0.0, 0.0]
         for p in self.players:
             if p.mode != "rl":
                 p.mode = "approach"
@@ -111,21 +115,41 @@ class Match:
         if not self.realistic:
             ball, bvel, robots = self.seen[-1]
             return own, ball, bvel, robots[1 - side][0], robots[1 - side][1]
-        lag = int(round(NOISE.perception_delay * 50))
-        ball, bvel, robots = self.seen[max(0, len(self.seen) - 1 - lag)]
+        _, _, robots = self._delayed()
         g = self.rng.normal
         own = own + np.array([g(0, NOISE.self_pos), g(0, NOISE.self_pos), g(0, NOISE.self_yaw)])
         opp, opp_v = robots[1 - side]
-        return (own, ball + g(0, NOISE.ball_pos, 2), bvel + g(0, NOISE.ball_vel, 2),
+        ball, bvel = self.track.pos[0, side], self.track.vel[0, side]
+        return (own, ball, bvel,
                 opp + np.array([g(0, NOISE.opp_pos), g(0, NOISE.opp_pos), g(0, NOISE.opp_yaw)]),
                 opp_v + g(0, NOISE.ball_vel, 2))
+
+    def _delayed(self):
+        lag = int(round(NOISE.perception_delay * 50))
+        return self.seen[max(0, len(self.seen) - 1 - lag)]
+
+    def _update_vision(self, dt):
+        """Each robot's front camera looks at the scene as it was perception_delay ago."""
+        ball, bvel, robots = self._delayed()
+        decel = self.cond.rolling_decel
+        for s in (0, 1):
+            (own, _), (opp, _) = robots[s], robots[1 - s]
+            kind_o = 0 if self.kinds[1 - s] == "go2" else 1
+            vis, dist = ball_visible(own[None, :2], own[None, 2], ball[None], opp[None, :2],
+                                     np.array([VISION.body_r[kind_o]]))
+            self.track.update(vis, dist, ball[None], bvel[None], dt, decel, side=s)
 
     def step_control(self, dt):
         """Called at the player rate: decide velocity commands."""
         self._snapshot()
+        if self.realistic:
+            self._update_vision(dt)
         for i, (robot, player) in enumerate(zip(self.robots, self.players)):
-            if self.pause > 0:
+            if self.pause > 0 or self.down[i] > 0:     # celebrating, or getting up after a fall
                 robot.set_command(0, 0, 0)
+                continue
+            if self.realistic and not hasattr(player, "act_match") and self.track.since[0, i] > 1.0:
+                robot.set_command(0, 0, 1.2)           # hand-written player lost the ball: look around
                 continue
             if hasattr(player, "act_match"):
                 robot.set_command(*player.act_match(self, dt))
@@ -160,11 +184,14 @@ class Match:
             else:
                 self.check_goal()
                 # referee: stand up a fallen robot, re-drop a ball stuck in a corner
-                for robot in self.robots:
+                for i, robot in enumerate(self.robots):
+                    self.down[i] = max(self.down[i] - dt, 0.0)
                     if robot.fallen():
                         self.falls += 1
                         x, y, yaw = robot.pose()
                         robot.reset(x, y, yaw)
+                        if self.realistic:
+                            self.down[i] = RECOVERY_TIME
                 if k % steps_per_ctrl == 0:
                     b = self.ball()[0][:2]
                     if np.linalg.norm(b - last_ball) < 0.02:
@@ -238,7 +265,7 @@ class Recorder:
             draw.text((xs if i == 0 else xs - lw, img.height - 40), line, font=self.small,
                       fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
         c = match.cond
-        wx = (f"{c.air_temp:.0f} C  {c.surface}  wind {np.hypot(*c.wind):.1f} m/s")
+        wx = (f"{c.air_temp:.0f} C  {c.surface}{' (wet)' if c.wet else ''}  wind {np.hypot(*c.wind):.1f} m/s")
         ww = draw.textlength(wx, font=self.small)
         draw.text(((img.width - ww) / 2, img.height - 40), wx, font=self.small, fill=(255, 255, 255),
                   stroke_width=2, stroke_fill=(0, 0, 0))
@@ -274,11 +301,14 @@ def main():
     ap.add_argument("--surface", default="turf", choices=list(realism.SURFACES))
     ap.add_argument("--battery", type=float, nargs=2, default=(0.9, 0.9), metavar=("HOME", "AWAY"),
                     help="starting battery charge, 0 to 1")
+    ap.add_argument("--wet", action="store_true", help="rain: less grip, ball skids and soaks up water")
+    ap.add_argument("--ball-pressure", type=float, default=0.8, help="ball inflation, bar (0.6 to 1.1 legal)")
     ap.add_argument("--ideal", action="store_true", help="no sensor noise, delays or perception limits")
     args = ap.parse_args()
 
     cond = Conditions(air_temp=args.temp, pressure=args.pressure * 100, wind=tuple(args.wind),
-                      surface=args.surface, soc={args.home: args.battery[0], args.away: args.battery[1]})
+                      surface=args.surface, soc={args.home: args.battery[0], args.away: args.battery[1]},
+                      wet=args.wet, ball_inflation=args.ball_pressure * 1e5, seed=args.seed)
     if args.home == args.away:
         cond.soc = {args.home: min(args.battery)}
     match = Match(args.home, args.away, args.seed, args.walker, (args.home_player, args.away_player),
