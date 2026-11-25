@@ -9,8 +9,9 @@ import mujoco
 import numpy as np
 from mujoco import rollout
 
-from .. import scene
+from .. import realism, scene
 from ..gait import CONFIGS as GAIT
+from ..realism import NOISE, Conditions
 from ..rl_walker import POLICY_DIR
 from .reference import reference_q
 from .soccer2d import MAX_BACK, MAX_FWD, MAX_SIDE, MAX_YAW, to_body, to_world
@@ -42,22 +43,29 @@ class BatchMLP:
 class MatchEnv:
     player_dt = 0.1
 
-    def __init__(self, n=256, nthread=8, seed=0):
+    def __init__(self, n=256, nthread=8, seed=0, realistic=True, nvariants=8):
         self.n = n
         self.rng = np.random.default_rng(seed)
+        self.realistic = realistic
         gains = {k: (WALK_CONFIGS[k].kp, WALK_CONFIGS[k].kd) for k in KINDS}
         self.wc = [WALK_CONFIGS[k] for k in KINDS]
         sim_dt = self.wc[0].sim_dt
         self.m = m = scene.build(*KINDS, pd_gains=gains, timestep=sim_dt)
+        # weather, pitch surface, wind and battery charge differ between matches
+        self.conds = [Conditions()] + [realism.random_conditions(self.rng) for _ in range(nvariants - 1)]
+        variants = [m] + [scene.build(*KINDS, pd_gains=gains, timestep=sim_dt, cond=c) for c in self.conds[1:]]
+        if not realistic:
+            variants = [m]
         self.sim_dt = sim_dt
         self.sub = self.wc[0].decimation                      # physics steps per walker step
         self.wsteps = int(round(self.player_dt / (sim_dt * self.sub)))  # walker steps per player step
         self.datas = [mujoco.MjData(m) for _ in range(nthread)]
         self.roll = rollout.Rollout(nthread=nthread)
-        self.models = [m] * n
+        self.models = [variants[i % len(variants)] for i in range(n)]
         self.nstate = mujoco.mj_stateSize(m, mujoco.mjtState.mjSTATE_FULLPHYSICS)
-        assert self.nstate == 1 + m.nq + m.nv
-        self.qo, self.vo = 1, 1 + m.nq
+        assert self.nstate == 1 + m.nq + m.nv + m.na
+        self.qo, self.vo, self.ao = 1, 1 + m.nq, 1 + m.nq + m.nv
+        self.delay = np.zeros((n, 2), dtype=int)
         self.walkers = [BatchMLP(POLICY_DIR / f"{k}_walk.npz") for k in KINDS]
         self.free_q, self.free_v, self.jq, self.jv, self.act = [], [], [], [], []
         for prefix, kind in zip(("home/", "away/"), KINDS):
@@ -89,6 +97,7 @@ class MatchEnv:
         self.cmd = np.zeros((n, 2, 3))        # player command (target)
         self.cmd_s = np.zeros((n, 2, 3))      # slew-limited command the walker follows
         self.wact = np.zeros((n, 2, 12))      # walker last action
+        self.wact2 = np.zeros((n, 2, 12))     # and the one before (control delay)
         self.phase = np.zeros((n, 2))
         self.last_pact = np.zeros((n, 2, 3))  # player last action
         self.steps = np.zeros(n, dtype=int)
@@ -141,6 +150,7 @@ class MatchEnv:
         self.cmd[idx, r] = 0
         self.cmd_s[idx, r] = 0
         self.wact[idx, r] = 0
+        self.wact2[idx, r] = 0
 
     def place_ball(self, idx, x, y):
         s = self.state
@@ -174,23 +184,58 @@ class MatchEnv:
         self._place_robot(idx, 1, x1, y1, yaw1)
         self.place_ball(idx, bx, by)
         self.phase[idx] = r.random((k, 2))
+        if self.realistic:
+            self.state[np.ix_(idx, np.arange(self.ao, self.nstate))] = r.uniform(0, 30, (k, self.m.na))
+            self.delay[idx] = r.integers(1, 9, (k, 2))
+        self._snapshot(idx)
         self.last_pact[idx] = 0
         self.steps[idx] = 0
         self.falls[idx] = 0
 
     # ---- observations ---------------------------------------------------
+    def _snapshot(self, idx=slice(None)):
+        """What the cameras see now; players act on it one player step (0.1 s) later."""
+        if not hasattr(self, "seen_pos"):
+            self.seen_pos = np.zeros((self.n, 2, 2))
+            self.seen_yaw = np.zeros((self.n, 2))
+            self.seen_vel = np.zeros((self.n, 2, 2))
+            self.seen_ball = np.zeros((self.n, 2))
+            self.seen_bvel = np.zeros((self.n, 2))
+        pos, yaw = self.robot_xy_yaw()
+        vel = self.robot_vel(yaw)
+        b, bv = self.ball()
+        self.seen_pos[idx] = pos[idx]
+        self.seen_yaw[idx] = yaw[idx]
+        for r in range(2):
+            self.seen_vel[idx, r] = to_world(vel[:, r, :2], yaw[:, r])[idx]
+        self.seen_ball[idx] = b[idx, :2]
+        self.seen_bvel[idx] = bv[idx, :2]
+
     def player_obs(self, side):
         n = self.n
         me, op = side, 1 - side
         sgn = 1.0 if side == 0 else -1.0
         pos, yaw = self.robot_xy_yaw()
         vel = self.robot_vel(yaw)
-        b, bv = self.ball()
-        p, po = pos[:, me] * sgn, pos[:, op] * sgn
-        ym = yaw[:, me] + (0 if side == 0 else np.pi)
-        yo = yaw[:, op] + (0 if side == 0 else np.pi)
-        vo_world = to_world(vel[:, op, :2], yaw[:, op]) * sgn
-        bb, bbv = b[:, :2] * sgn, bv[:, :2] * sgn
+        if self.realistic:
+            g = self.rng.normal
+            own = pos[:, me] + g(0, NOISE.self_pos, (n, 2))
+            yme = yaw[:, me] + g(0, NOISE.self_yaw, n)
+            po_w = self.seen_pos[:, op] + g(0, NOISE.opp_pos, (n, 2))
+            yop = self.seen_yaw[:, op] + g(0, NOISE.opp_yaw, n)
+            vo_w = self.seen_vel[:, op] + g(0, NOISE.ball_vel, (n, 2))
+            b = self.seen_ball + g(0, NOISE.ball_pos, (n, 2))
+            bv = self.seen_bvel + g(0, NOISE.ball_vel, (n, 2))
+        else:
+            own, yme, po_w, yop = pos[:, me], yaw[:, me], pos[:, op], yaw[:, op]
+            vo_w = to_world(vel[:, op, :2], yaw[:, op])
+            b, bv = self.ball()
+            b, bv = b[:, :2], bv[:, :2]
+        p, po = own * sgn, po_w * sgn
+        ym = yme + (0 if side == 0 else np.pi)
+        yo = yop + (0 if side == 0 else np.pi)
+        vo_world = vo_w * sgn
+        bb, bbv = b * sgn, bv * sgn
 
         def rel(q):
             return to_body(q - p, ym)
@@ -215,6 +260,12 @@ class MatchEnv:
         v.pos, v.yaw = self.robot_xy_yaw()
         b, bv = self.ball()
         v.ball, v.bvel = b[:, :2].copy(), bv[:, :2].copy()
+        if self.realistic:      # the hand-written player sees through the same cameras
+            g = self.rng.normal
+            v.pos = v.pos.copy()
+            v.pos[:, :] += g(0, NOISE.self_pos, v.pos.shape)
+            v.ball = self.seen_ball + g(0, NOISE.ball_pos, (self.n, 2))
+            v.bvel = self.seen_bvel + g(0, NOISE.ball_vel, (self.n, 2))
         v.kind = self.kind
         return v
 
@@ -224,10 +275,17 @@ class MatchEnv:
         quat = s[:, qo + 3:qo + 7]
         grav = quat_rotate_inv(quat, np.tile([0, 0, -1.0], (self.n, 1)))
         ang = s[:, vo + 3:vo + 6]
+        jq, jv = s[:, self.qo + self.jq[r]], s[:, self.vo + self.jv[r]]
+        if self.realistic:
+            u = lambda *sh: self.rng.uniform(-1, 1, sh)
+            ang = ang + NOISE.ang_vel * u(self.n, 3)
+            grav = grav + NOISE.gravity * u(self.n, 3)
+            jq = jq + NOISE.joint_pos * u(self.n, 12)
+            jv = jv + NOISE.joint_vel * u(self.n, 12)
         ph = 2 * np.pi * self.phase[:, r]
         return np.concatenate([
             ang * 0.25, grav, self.cmd_s[:, r] * np.array([2.0, 2.0, 0.25]),
-            s[:, self.qo + self.jq[r]] - self.default[r], s[:, self.vo + self.jv[r]] * 0.05,
+            jq - self.default[r], jv * 0.05,
             self.wact[:, r], np.sin(ph)[:, None], np.cos(ph)[:, None],
         ], 1)
 
@@ -257,11 +315,15 @@ class MatchEnv:
                 dv[:, 2] = np.clip(self.cmd[:, r, 2] - self.cmd_s[:, r, 2], -6 * wdt, 6 * wdt)
                 self.cmd_s[:, r] += dv
                 a = np.clip(self.walkers[r](self._walker_obs(r)), -5, 5)
+                prev, prev2 = self.wact[:, r].copy(), self.wact2[:, r].copy()
+                self.wact2[:, r] = prev
                 self.wact[:, r] = a
+                d = self.delay[:, r][:, None]
                 for k in range(self.sub):
                     ph = (self.phase[:, r] + (k + 1) * self.sim_dt / self.period[r]) % 1.0
+                    ak = np.where(k < d - self.sub, prev2, np.where(k < d, prev, a))
                     self.ctrl[:, k, self.act[r]] = (reference_q(KINDS[r], self.cmd_s[:, r], ph)
-                                                    + self.wc[r].action_scale * a)
+                                                    + self.wc[r].action_scale * ak)
             self.roll.rollout(self.models, self.datas, np.ascontiguousarray(self.state), self.ctrl,
                               nstep=self.sub, skip_checks=True, state=self.st_out)
             self.state = self.st_out[:, -1].copy()
@@ -286,6 +348,7 @@ class MatchEnv:
             if len(o):
                 self.place_ball(o, np.zeros(len(o)), self.rng.uniform(-0.5, 0.5, len(o)))
 
+        self._snapshot()
         self.steps += 1
         self.falls += fell.sum(1)
         b = self.ball()[0]

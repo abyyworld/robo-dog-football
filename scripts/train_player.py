@@ -27,8 +27,8 @@ OPP_SCRIPTED, OPP_POOL, OPP_SELF = 0, 1, 2
 class SelfPlay:
     obs_dim, act_dim = OBS_DIM, ACT_DIM
 
-    def __init__(self, n, seed=0, p_scripted=0.3, p_pool=0.4):
-        self.env = Soccer2D(n, seed)
+    def __init__(self, n, seed=0, p_scripted=0.3, p_pool=0.4, realistic=True):
+        self.env = Soccer2D(n, seed, realistic)
         self.n = n
         self.rng = np.random.default_rng(seed + 1)
         self.p = (p_scripted, p_pool)
@@ -153,19 +153,24 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--torch-threads", type=int, default=6)
     ap.add_argument("--bc", action="store_true", help="start by imitating the hand-written player")
+    ap.add_argument("--resume", default="", help="start from a saved .pt")
+    ap.add_argument("--tag", default="", help="suffix for output files")
+    ap.add_argument("--ideal", action="store_true", help="no camera delay/noise, old ball friction range")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     torch.set_num_threads(args.torch_threads)
 
-    sp = SelfPlay(args.envs, args.seed)
+    sp = SelfPlay(args.envs, args.seed, realistic=not args.ideal)
     ppo = PPO(sp, horizon=32, init_std=0.3, ent_coef=0.001, gamma=0.99, lr=3e-4, max_lr=1e-3)
+    if args.resume:
+        ppo.ac.load_state_dict(torch.load(args.resume))
     if args.bc:
         behaviour_clone(ppo.ac)
         export_npz(ppo.ac, ROOT / "policies" / "player_bc.npz")
     out = ROOT / "policies"
     out.mkdir(exist_ok=True)
-    log = open(out / "player_log.jsonl", "a")
+    log = open(out / f"player{args.tag}_log.jsonl", "a")
     pool = []
     t0 = time.time()
     for it in range(1, args.iters + 1):
@@ -193,10 +198,10 @@ def main():
         if it % 20 == 0:
             pool.append(copy.deepcopy(ppo.ac).eval())
             pool = pool[-20:]
-            torch.save(ppo.ac.state_dict(), out / "player_2d.pt")
-            export_npz(ppo.ac, out / "player_2d.npz")
-    torch.save(ppo.ac.state_dict(), out / "player_2d.pt")
-    export_npz(ppo.ac, out / "player_2d.npz")
+            torch.save(ppo.ac.state_dict(), out / f"player_2d{args.tag}.pt")
+            export_npz(ppo.ac, out / f"player_2d{args.tag}.npz")
+    torch.save(ppo.ac.state_dict(), out / f"player_2d{args.tag}.pt")
+    export_npz(ppo.ac, out / f"player_2d{args.tag}.npz")
 
 
 if __name__ == "__main__":

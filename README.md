@@ -4,6 +4,7 @@ Two robot dogs play 1v1 football in MuJoCo: a Unitree **Go2** (blue) against a U
 They are the same two models as our real robots, so the code is laid out to move onto them later.
 
 Videos:
+- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, turf, sensor noise, delays, camera lag), RL player on the Go2 vs hand-written player on the A2, 12 C with 2 m/s wind
 - [videos/match_selfplay.mp4](videos/match_selfplay.mp4): RL player (self-play, fine-tuned in full physics) on the Go2 vs hand-written player on the A2, both on RL walking
 - [videos/match_rl.mp4](videos/match_rl.mp4): hand-written players on RL walking
 - [videos/match_scripted.mp4](videos/match_scripted.mp4): first version, everything hand-written
@@ -23,6 +24,9 @@ uv run python scripts/push_test.py --walker rl --push 1.6                 # shov
 uv run robo-dog-football --home-player rl --seconds 28 --seed 4 --out videos/match_selfplay.mp4
 uv run python scripts/eval_player.py --matches 8 --seconds 60             # RL player vs hand-written
 uv run python scripts/eval_player_batch.py                                # same, 256 matches at once
+uv run robo-dog-football --home-player rl --seconds 30 --seed 6 --temp 12 --wind 2 0 --out videos/match_realistic.mp4
+uv run python scripts/check_realism.py                                    # physics models vs their target numbers
+uv run python scripts/fit_power.py                                        # power draw vs the real robots
 ```
 
 Options: `--home` and `--away` pick `go2` or `a2` for each side, `--seed` changes kickoff positions,
@@ -55,6 +59,51 @@ A simple referee stands a fallen robot back up and re-drops a ball that is stuck
 
 Pitch: 8 m x 5.2 m with side boards, 1.6 m wide goals, a 22 cm ball.
 
+## Realism
+
+Everything runs on real-world physics by default (`src/robo_dog_football/realism.py`). Numbers
+come from Unitree, FIFA and published papers where they exist; the ones marked EST in the code
+are engineering estimates where nothing is published. `uv run python scripts/check_realism.py`
+prints each model next to its target.
+
+| Factor | How it is modelled | Main numbers and sources |
+|---|---|---|
+| Motor torque and speed | MuJoCo 4 DC motor actuator: torque capped by the current limit and by back-EMF against the battery voltage, so torque falls off near top speed | Go2 hip/thigh 23.7 N m, 30.1 rad/s; calf 45.43 N m, 15.7 rad/s (Unitree URDF; GO-M8010-6 motor: 30 rad/s at 24 V). A2 hip/thigh 120 N m, 22 rad/s; calf 180 N m, 14.7 rad/s (Unitree A2 URDF) |
+| Motor losses | Copper loss R I^2 from a Go2 motor teardown (0.44 ohm line resistance, Kt 0.26 N m/A, 6.33:1 gear): R = 0.077 ohm at the joint. A2: EST, scaled from the Go2 motor | simplexitypd.com Go2 motor teardown |
+| Joint friction and rotor inertia | Go2: damping 0.1, dry friction 0.2 N m, armature 0.01 / 0.02 (calf), from Unitree's own model and RL repo. MuJoCo Menagerie's Go2 has damping 2.0, 20x higher, which wasted a lot of power | unitree_mujoco, unitree_rl_mjlab |
+| Motor heat | Winding temperature per motor (first-order thermal model, air temperature as the sink). The driver derates torque from 75 C and stops at 85 C | Go2-W runs stopped near 85 C after 26 to 36 min (arXiv 2606.21387); heat capacity EST from the 0.53 kg motor |
+| Battery | Voltage falls with charge and in the cold, sags under load, and sets the motors' top speed. Charge drains with every joule used | Go2: 33.6 V full, 28 V empty, 236.8 Wh (unitree.com/go2). A2: 50.4 V, 907.2 Wh (unitree.com/a2) |
+| Energy | Per joint R I^2 + tau w, braking power only partly recovered, plus the computer and sensors (idle draw EST) | Check against the real Go2: model 112 W standing and 143 W walking at 0.5 m/s, measured 119 W and 191 W (arXiv 2509.01765) |
+| Air | Density from temperature and pressure (gas law), viscosity from temperature, optional wind. Drag on the ball and the robots | Ball drag coefficient 0.5 below the drag crisis (Hong and Asai 2014); at 5 m/s drag slows the ball about 0.65 m/s^2 |
+| Ball | Size 5, 0.43 kg, hollow shell, spin lift (Magnus). Bounce follows inflation pressure, which follows the air temperature, and the cover loses bounce in the cold | IFAB Laws of the Game; FIFA ball test (2 m drop: 135 to 155 cm at 20 C, at least 125 cm at 5 C) |
+| Pitch surface | `turf`, `grass` or `indoor`: foot grip, ball rolling slowdown and ball bounce | FIFA turf: ball roll 4 to 10 m from a 1 m ramp (about 0.8 m/s^2), rebound 0.6 to 1.0 m from 2 m. Foot grip EST (Go2 foot on tile measured 1.14) |
+| Sensors | IMU and joint encoder noise, as used for Go2 sim-to-real (legged_gym, Isaac Lab, mjlab) | joint angle 0.01 rad, joint speed 1.5 rad/s, gyro 0.2 rad/s, gravity 0.05 |
+| Delays | 4 to 32 ms from policy to motors; the players see the ball and the opponent through a camera 0.1 s late, with 5 cm ball and 8 cm robot position noise, and know their own position to 3 cm | walk-these-ways and DribbleBot use 30 ms action lag; DribbleBot camera 20 to 60 ms; quadruped goalkeeper 80 to 100 ms and 5 cm ball noise |
+| Mass | A2 base +1.93 kg so the robot weighs the official 42 kg with batteries | unitree.com/a2 |
+
+Set the conditions for a match:
+
+```bash
+uv run robo-dog-football --home-player rl --temp 5 --surface grass --wind 3 0 --battery 0.3 0.9
+uv run robo-dog-football --pressure 850 --out ""      # high altitude (about 1500 m): thinner air
+uv run robo-dog-football --ideal --out ""             # no noise, delays or camera limits
+```
+
+Training randomises all of this: every walking environment gets its own weather, surface,
+battery charge, motor strength and constant, PD gains, joint friction, payload and centre of
+mass, warm or cold motors and a control delay; every training match gets its own weather,
+surface, wind and batteries.
+
+Not modelled yet: motor heating from iron and gearbox losses (only copper loss), wet or
+uneven ground, a real camera image (the camera is modelled as delay plus noise), a ball
+going flat, and robot-to-robot radio delays. Unitree publishes no A2 motor or thermal data,
+so those A2 numbers are estimates.
+
+Related work we compared against: DribbleBot (MIT, Go1 dribbling, size 3 ball, randomised
+ball drag and camera delay), the quadruped goalkeeper (Mini Cheetah), DexDribbler (Go1),
+quadruped team soccer (Go1, CoRL 2025) and DeepMind's OP3 humanoid soccer. No published Go2
+or A2 football work was found.
+
 ## RL walking
 
 Training code is in `src/robo_dog_football/rl/` and runs on a laptop CPU (no GPU needed):
@@ -85,6 +134,23 @@ Results after 600 iterations (about 35 min per robot on an M4, both trained at o
 | Falls in 40 s with 1.0 m/s shoves (Go2, A2) | 2, 1 | 0, 0 |
 | Falls in 40 s with 1.6 m/s shoves (Go2, A2) | 10, 5 | 2, 2 |
 | Falls per 30 s match (8 seeds) | 1 to 5 | 0 to 2 |
+
+**Retrained on realistic physics** (see Realism above). The walkers above were trained on
+ideal motors with MuJoCo Menagerie's high Go2 joint damping. They were retrained from there:
+400 iterations with all the randomisation, sensor noise and delays, then 250 more with
+shoves up to 1.3 m/s (about 45 min in all, both robots at once). The old walkers are kept as
+`policies/<robot>_walk_ideal.npz`.
+
+| On realistic physics | Old walkers (`_ideal`) | New walkers |
+|---|---|---|
+| Falls per robot-minute, 512 randomised robots (Go2 / A2) | 0.38 / 0.54 | 0.08 / 0.02 |
+| Speed tracking error (mean squared, m^2/s^2, Go2 / A2) | 0.134 / 0.232 | 0.038 / 0.036 |
+| Falls in 4 x 40 s with 1.6 m/s shoves (Go2 / A2) | 5 / 10 | 2 / 2 |
+| Average power in the shove test (Go2 / A2) | 302 W / 558 W | about 180 W / 270 W |
+| Tracks 1.2 m/s forward (Go2 / A2) | | 1.14 / 1.21 |
+
+The new walkers also use about half the power, because they no longer fight the old, too
+high joint damping and they learned under a power penalty.
 
 ## Self-play player
 
@@ -129,10 +195,33 @@ On a second seed the fine-tuned player scored 69% against 62% for the 2D one, an
 player head to head 321 - 289. In 8 one-minute matches in the normal (slower, 1 kHz) match
 loop it beat the hand-written player 14 - 7. It is still weaker as the A2 than as the Go2.
 
+**Retrained on realistic physics.** Moved onto realistic physics with the old walkers, that
+player's goal share fell from 71% to 47%; with the new walkers it was back to 64%. Both
+training stages were then rerun with realism: 150 more iterations of 2D self-play with the real
+ball slowdown and air drag and the camera delay and noise (`player_2d_real.npz`), then 150
+iterations of full-physics fine-tuning in matches with random weather, surfaces, wind and
+battery levels (iteration 125 kept). The previous player is kept as `player_ideal.npz`.
+
+| Realistic physics, vs the hand-written player (2 seeds, about 4 h of play per robot) | Goals for - against | Goal share |
+|---|---|---|
+| Previous player (`player_ideal.npz`) | 181 - 104 | 64% |
+| Retrained player (`player.npz`) | 237 - 114 | 68% |
+
+Head to head the retrained player beats the previous one 108 - 74. It now plays about as well
+as the A2 as it does as the Go2. Goals are rarer than before: the ball slows down faster on
+turf, and the players see it 0.1 s late and with noise, like a real camera.
+
+```bash
+uv run --group rl python scripts/train_walk.py --robot go2 --iters 400 --resume policies/go2_walk_ideal.pt --tag _real
+uv run --group rl python scripts/train_player.py --iters 150 --resume policies/player_2d.pt --tag _real
+uv run --group rl python scripts/finetune_player.py --iters 150 --init player_2d_real --tag _real
+```
+
 ## Files
 
 ```
 src/robo_dog_football/
+  realism.py     motors, battery, heat, air, pitch surfaces, ball, sensor noise and delays
   scene.py       pitch, goals, ball, cameras; attaches both robots
   gait.py        hand-written trot walking controller (velocity command -> torques)
   rl_walker.py   learned walking controller (same interface)
@@ -148,9 +237,11 @@ assets/a2   Unitree A2 from unitreerobotics/unitree_mujoco (BSD-3-Clause)
 
 ## Next steps
 
-- Match the sim to the real Go2 and A2 (motor gains, latency, IMU noise), then try the
-  walking policies on the real robots.
-- Make the player stronger as the A2 (its ball contact is only through its legs).
+- Measure our own robots to replace the estimates: motor temperatures and battery current
+  from `LowState` during a walk, and the A2's motor data, which Unitree does not publish.
+- Make our walking as efficient as Unitree's: the sim A2 uses about 280 W at 1.1 m/s where the
+  real one averages under 180 W.
+- Try the walking policies on the real robots.
 - Train the full-physics stage with more self-play against itself, not only fixed opponents.
 - Real kicks with a front leg, instead of pushing the ball.
 - Bridge to the real robots: ball and robot tracking plus `SportClient.Move`.

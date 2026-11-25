@@ -36,11 +36,13 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--torch-threads", type=int, default=2)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--tag", default="", help="suffix for output files")
+    ap.add_argument("--ideal", action="store_true", help="no motor/battery/weather randomisation, noise or delay")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.torch_threads)
-    env = WalkEnv(args.robot, args.envs, args.threads, args.seed)
+    env = WalkEnv(args.robot, args.envs, args.threads, args.seed, realistic=not args.ideal)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     ppo = PPO(env, device=dev)
     print("device", dev, flush=True)
@@ -48,7 +50,7 @@ def main():
     out.mkdir(exist_ok=True)
     if args.resume:
         ppo.ac.load_state_dict(torch.load(args.resume, map_location=dev))
-    log = open(out / f"{args.robot}_walk_log.jsonl", "a")
+    log = open(out / f"{args.robot}_walk{args.tag}_log.jsonl", "a")
     t0 = time.time()
     best = -1e9
     for it in range(1, args.iters + 1):
@@ -70,10 +72,10 @@ def main():
         if it % 10 == 0:
             print(row, flush=True)
         if it % 50 == 0 or it == args.iters:
-            torch.save(ppo.ac.state_dict(), out / f"{args.robot}_walk.pt")
-            export_npz(ppo.ac, out / f"{args.robot}_walk.npz")
+            torch.save(ppo.ac.state_dict(), out / f"{args.robot}_walk{args.tag}.pt")
+            export_npz(ppo.ac, out / f"{args.robot}_walk{args.tag}.npz")
             if it % 100 == 0:
-                torch.save(ppo.ac.state_dict(), out / f"{args.robot}_walk_{it}.pt")
+                torch.save(ppo.ac.state_dict(), out / f"{args.robot}_walk{args.tag}_{it}.pt")
             if row["ret"] > best:
                 best = row["ret"]
 

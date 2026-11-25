@@ -4,30 +4,41 @@
 """
 
 import argparse
+from collections import deque
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from . import scene
+from . import realism, scene
 from .gait import TrotController
 from .player import Player
+from .realism import NOISE, Conditions
 
 NOSE = {"go2": 0.33, "a2": 0.42}
 NAMES = {"go2": "GO2", "a2": "A2"}
 
 
 class Match:
-    def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted")):
-        self.m = scene.build(home, away)
+    def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted"),
+                 cond: Conditions | None = None, realistic=True):
+        self.cond = cond or Conditions()
+        self.realistic = realistic
+        self.m = scene.build(home, away, cond=self.cond)
         self.d = mujoco.MjData(self.m)
         self.rng = np.random.default_rng(seed)
         self.kinds = (home, away)
         if walker == "rl":
-            from .rl_walker import RLWalker as Walker
+            from .rl_walker import RLWalker
+            self.robots = [RLWalker(self.m, self.d, "home/", home, realistic=realistic, seed=seed),
+                           RLWalker(self.m, self.d, "away/", away, realistic=realistic, seed=seed + 1)]
         else:
-            Walker = TrotController
-        self.robots = [Walker(self.m, self.d, "home/", home), Walker(self.m, self.d, "away/", away)]
+            self.robots = [TrotController(self.m, self.d, "home/", home),
+                           TrotController(self.m, self.d, "away/", away)]
+        self.power = [realism.PowerTracker(self.m, "home/", home, self.cond),
+                      realism.PowerTracker(self.m, "away/", away, self.cond)]
+        # what each robot's camera saw, 50 Hz, for perception delay
+        self.seen = deque(maxlen=50)
         speeds = [getattr(r, "wcfg", None) and r.wcfg.cmd_range[0][1] * 0.9 or r.cfg.max_v[0]
                   for r in self.robots]
         self.players = [Player(attack_dir=+1, nose=NOSE[home], max_speed=speeds[0]),
@@ -80,9 +91,38 @@ class Match:
             return True
         return False
 
+    def _snapshot(self):
+        ball, bvel = self.ball()
+        robots = []
+        for r in self.robots:
+            x, y, yaw = r.pose()
+            v, _ = r.base_vel()
+            c, s = np.cos(yaw), np.sin(yaw)
+            robots.append((np.array([x, y, yaw]), np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])))
+        self.seen.append((ball[:2].copy(), bvel[:2].copy(), robots))
+
+    def perceived(self, side):
+        """What robot `side` knows: its own pose (localisation noise), and the ball and the
+        opponent as its camera saw them perception_delay ago, with detection noise.
+        Returns (own xyyaw, ball xy, ball vel xy, opp xyyaw, opp vel xy), world frame."""
+        if not self.seen:
+            self._snapshot()
+        own = np.array(self.robots[side].pose())
+        if not self.realistic:
+            ball, bvel, robots = self.seen[-1]
+            return own, ball, bvel, robots[1 - side][0], robots[1 - side][1]
+        lag = int(round(NOISE.perception_delay * 50))
+        ball, bvel, robots = self.seen[max(0, len(self.seen) - 1 - lag)]
+        g = self.rng.normal
+        own = own + np.array([g(0, NOISE.self_pos), g(0, NOISE.self_pos), g(0, NOISE.self_yaw)])
+        opp, opp_v = robots[1 - side]
+        return (own, ball + g(0, NOISE.ball_pos, 2), bvel + g(0, NOISE.ball_vel, 2),
+                opp + np.array([g(0, NOISE.opp_pos), g(0, NOISE.opp_pos), g(0, NOISE.opp_yaw)]),
+                opp_v + g(0, NOISE.ball_vel, 2))
+
     def step_control(self, dt):
         """Called at the player rate: decide velocity commands."""
-        ball, bvel = self.ball()
+        self._snapshot()
         for i, (robot, player) in enumerate(zip(self.robots, self.players)):
             if self.pause > 0:
                 robot.set_command(0, 0, 0)
@@ -90,9 +130,10 @@ class Match:
             if hasattr(player, "act_match"):
                 robot.set_command(*player.act_match(self, dt))
                 continue
-            other = self.robots[1 - i].pose()
+            own, ball, bvel, other, _ = self.perceived(i)
             other_drib = self.players[1 - i].mode == "dribble"
-            robot.set_command(*player.act(robot.pose(), ball, bvel, other, other_drib))
+            ball3 = np.array([ball[0], ball[1], scene.BALL_RADIUS])
+            robot.set_command(*player.act(tuple(own), ball3, np.append(bvel, 0.0), tuple(other), other_drib))
 
     def run(self, seconds, on_frame=None, fps=30, control_hz=50):
         dt = self.m.opt.timestep
@@ -103,9 +144,12 @@ class Match:
         for k in range(n):
             if k % steps_per_ctrl == 0:
                 self.step_control(steps_per_ctrl * dt)
-            for robot in self.robots:
+            for robot, pw in zip(self.robots, self.power):
                 robot.step(dt)
+                pw.limit(self.d)
             mujoco.mj_step(self.m, self.d)
+            for pw in self.power:
+                pw.step(self.m, self.d, dt)
             self.time += dt
 
             if self.pause > 0:
@@ -187,6 +231,17 @@ class Recorder:
         mins, secs = divmod(int(match.time), 60)
         draw.text((24, 22), f"{mins}:{secs:02d}", font=self.font, fill=(255, 255, 255),
                   stroke_width=3, stroke_fill=(0, 0, 0))
+        for i, (pw, xs) in enumerate(zip(match.power, (24, img.width - 24))):
+            t = pw.temps(match.d).max()
+            line = f"{NAMES[match.kinds[i]]}  battery {pw.soc:.0%}  motors {t:.0f} C"
+            lw = draw.textlength(line, font=self.small)
+            draw.text((xs if i == 0 else xs - lw, img.height - 40), line, font=self.small,
+                      fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+        c = match.cond
+        wx = (f"{c.air_temp:.0f} C  {c.surface}  wind {np.hypot(*c.wind):.1f} m/s")
+        ww = draw.textlength(wx, font=self.small)
+        draw.text(((img.width - ww) / 2, img.height - 40), wx, font=self.small, fill=(255, 255, 255),
+                  stroke_width=2, stroke_fill=(0, 0, 0))
         if match.banner:
             bw = draw.textlength(match.banner, font=self.big)
             draw.text(((img.width - bw) / 2, img.height * 0.4), match.banner, font=self.big,
@@ -213,9 +268,21 @@ def main():
     ap.add_argument("--away", default="a2", choices=["go2", "a2"])
     ap.add_argument("--out", default="videos/match.mp4", help="video path, or '' for no video")
     ap.add_argument("--view", action="store_true", help="open the interactive viewer (macOS: run with mjpython)")
+    ap.add_argument("--temp", type=float, default=20.0, help="air temperature, C")
+    ap.add_argument("--pressure", type=float, default=1013.25, help="air pressure, hPa (altitude)")
+    ap.add_argument("--wind", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"), help="wind, m/s")
+    ap.add_argument("--surface", default="turf", choices=list(realism.SURFACES))
+    ap.add_argument("--battery", type=float, nargs=2, default=(0.9, 0.9), metavar=("HOME", "AWAY"),
+                    help="starting battery charge, 0 to 1")
+    ap.add_argument("--ideal", action="store_true", help="no sensor noise, delays or perception limits")
     args = ap.parse_args()
 
-    match = Match(args.home, args.away, args.seed, args.walker, (args.home_player, args.away_player))
+    cond = Conditions(air_temp=args.temp, pressure=args.pressure * 100, wind=tuple(args.wind),
+                      surface=args.surface, soc={args.home: args.battery[0], args.away: args.battery[1]})
+    if args.home == args.away:
+        cond.soc = {args.home: min(args.battery)}
+    match = Match(args.home, args.away, args.seed, args.walker, (args.home_player, args.away_player),
+                  cond=cond, realistic=not args.ideal)
     if args.view:
         import time
 
@@ -232,6 +299,8 @@ def main():
     match.run(args.seconds, on_frame=rec)
     print(f"final score {NAMES[args.home]} {match.score[0]} - {match.score[1]} {NAMES[args.away]}"
           f"  goals {match.goals}  falls {match.falls}")
+    for k, pw in zip((args.home, args.away), match.power):
+        print(f"{NAMES[k]}: {pw.summary(match.d)}")
     if rec:
         rec.save(args.out)
         print(f"saved {args.out}")

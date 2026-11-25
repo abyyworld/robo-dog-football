@@ -9,6 +9,7 @@ does not rely on one exact contact model.
 
 import numpy as np
 
+from ..realism import BALL, NOISE
 from ..scene import BALL_RADIUS, GOAL_HALF_WIDTH, HALF_LENGTH, HALF_WIDTH
 
 L, W, G, RB = HALF_LENGTH, HALF_WIDTH, GOAL_HALF_WIDTH, BALL_RADIUS
@@ -52,8 +53,9 @@ class Soccer2D:
     substeps = 5
     max_steps = 300      # 30 s
 
-    def __init__(self, n, seed=0):
+    def __init__(self, n, seed=0, realistic=True):
         self.n = n
+        self.realistic = realistic
         self.rng = np.random.default_rng(seed)
         self.pos = np.zeros((n, 2, 2))
         self.yaw = np.zeros((n, 2))
@@ -67,6 +69,12 @@ class Soccer2D:
         self.last_act = np.zeros((n, 2, 3))
         self.kick_gain = np.ones(n)
         self.ball_dec = np.ones(n)
+        self.ball_drag = np.zeros(n)
+        self.seen_pos = np.zeros((n, 2, 2))
+        self.seen_yaw = np.zeros((n, 2))
+        self.seen_vel = np.zeros((n, 2, 2))
+        self.seen_ball = np.zeros((n, 2))
+        self.seen_bvel = np.zeros((n, 2))
         self.tau = np.ones(n)
         self.score = np.zeros((n, 2))
         self.reset(np.arange(n))
@@ -97,24 +105,54 @@ class Soccer2D:
         self.last_act[idx] = 0
         self.steps[idx] = 0
         self.kick_gain[idx] = r.uniform(1.2, 3.5, k)
-        self.ball_dec[idx] = r.uniform(0.08, 0.35, k)
+        if self.realistic:
+            # rolling resistance of indoor floors to grass (realism.SURFACES), and air drag
+            # 0.5 rho Cd A / m for air from 0 to 35 C
+            self.ball_dec[idx] = r.uniform(0.3, 1.1, k)
+            rho = r.uniform(1.10, 1.30, k)
+            self.ball_drag[idx] = 0.5 * rho * BALL.drag_coef * np.pi * BALL.radius ** 2 / BALL.mass
+        else:
+            self.ball_dec[idx] = r.uniform(0.08, 0.35, k)
         self.tau[idx] = r.uniform(0.08, 0.2, k)
         self.score[idx] = 0
+        self._snapshot(idx)
 
     # ---- observations ---------------------------------------------------
+    def _snapshot(self, idx=slice(None)):
+        """What the cameras see now; the players act on it one step (0.1 s) later."""
+        self.seen_pos[idx] = self.pos[idx]
+        self.seen_yaw[idx] = self.yaw[idx]
+        self.seen_vel[idx] = to_world(self.vb[idx, :, :2], self.yaw[idx])
+        self.seen_ball[idx] = self.ball[idx]
+        self.seen_bvel[idx] = self.bvel[idx]
+
     def observe(self, side):
         """Egocentric observation for robot `side` (0 or 1) in every env, mirrored so that
-        every robot attacks towards +x."""
+        every robot attacks towards +x. With realism, the ball and the opponent come from the
+        cameras 0.1 s ago with detection noise, and the robot's own pose has localisation noise."""
         n = self.n
         me, op = side, 1 - side
         sgn = 1.0 if side == 0 else -1.0
-        p = self.pos[:, me] * sgn
-        po = self.pos[:, op] * sgn
-        b = self.ball * sgn
-        bv = self.bvel * sgn
-        yaw = self.yaw[:, me] + (0 if side == 0 else np.pi)
-        yo = self.yaw[:, op] + (0 if side == 0 else np.pi)
-        vo_world = to_world(self.vb[:, op, :2], self.yaw[:, op]) * sgn
+        if self.realistic:
+            g = self.rng.normal
+            own = self.pos[:, me] + g(0, NOISE.self_pos, (n, 2))
+            yme = self.yaw[:, me] + g(0, NOISE.self_yaw, n)
+            opp = self.seen_pos[:, op] + g(0, NOISE.opp_pos, (n, 2))
+            yop = self.seen_yaw[:, op] + g(0, NOISE.opp_yaw, n)
+            vo_w = self.seen_vel[:, op] + g(0, NOISE.ball_vel, (n, 2))
+            ball = self.seen_ball + g(0, NOISE.ball_pos, (n, 2))
+            bvel = self.seen_bvel + g(0, NOISE.ball_vel, (n, 2))
+        else:
+            own, yme, opp, yop = self.pos[:, me], self.yaw[:, me], self.pos[:, op], self.yaw[:, op]
+            vo_w = to_world(self.vb[:, op, :2], self.yaw[:, op])
+            ball, bvel = self.ball, self.bvel
+        p = own * sgn
+        po = opp * sgn
+        b = ball * sgn
+        bv = bvel * sgn
+        yaw = yme + (0 if side == 0 else np.pi)
+        yo = yop + (0 if side == 0 else np.pi)
+        vo_world = vo_w * sgn
         goal = np.array([L, 0.0])
         own = np.array([-L, 0.0])
         rel = lambda v: to_body(v - p, yaw)
@@ -167,7 +205,8 @@ class Soccer2D:
             # ball rolling
             self.ball += self.bvel * h
             sp = np.linalg.norm(self.bvel, axis=-1) + 1e-9
-            self.bvel *= (np.clip(sp - self.ball_dec * h, 0, None) / sp)[:, None]
+            dec = self.ball_dec + self.ball_drag * sp ** 2
+            self.bvel *= (np.clip(sp - dec * h, 0, None) / sp)[:, None]
             # ball-robot contacts
             for s in (0, 1):
                 discs = DISCS[self.kind[:, s]]                         # (n, 5, 3)
@@ -204,6 +243,7 @@ class Soccer2D:
             goal[scored] = np.where(self.ball[scored, 0] > 0, 1, -1)
             self.ball[:, 0] = np.clip(self.ball[:, 0], -L - 0.5, L + 0.5)
 
+        self._snapshot()
         self.steps += 1
         d_new = np.linalg.norm(self.ball[:, None] - self.pos, axis=-1)
         rew = np.zeros((n, 2))
@@ -227,7 +267,11 @@ def scripted_actions(env: Soccer2D, side, mode):
     sgn = 1.0 if side == 0 else -1.0
     p = env.pos[:, side] * sgn
     yaw = env.yaw[:, side] + (0 if side == 0 else np.pi)
-    b = env.ball * sgn + 0.35 * env.bvel * sgn
+    if getattr(env, "realistic", False):     # 2D sim: the same delayed camera view
+        ball, bvel = env.seen_ball, env.seen_bvel
+    else:
+        ball, bvel = env.ball, env.bvel
+    b = ball * sgn + 0.35 * bvel * sgn
     b[:, 0] = np.clip(b[:, 0], -L + 0.15, L - 0.15)
     b[:, 1] = np.clip(b[:, 1], -W + 0.15, W - 0.15)
     kind = env.kind[:, side]

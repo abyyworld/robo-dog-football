@@ -10,6 +10,7 @@ import numpy as np
 
 from .gait import LEGS, TrotController
 from .gait import CONFIGS as GAIT
+from .realism import NOISE
 from .rl.reference import reference_q
 from .rl.walk_env import WALK_CONFIGS
 
@@ -39,8 +40,13 @@ class MLPPolicy:
 
 
 class RLWalker(TrotController):
-    def __init__(self, model, data, prefix, kind, policy_path=None):
+    def __init__(self, model, data, prefix, kind, policy_path=None, realistic=True, seed=0):
         super().__init__(model, data, prefix, kind)
+        self.realistic = realistic
+        self.rng = np.random.default_rng(seed)
+        # policy output reaches the motor drivers this much later
+        self.delay = self.rng.uniform(*NOISE.control_delay) if realistic else 0.0
+        self.pending = []                # (time left, action) waiting to reach the drivers
         self.wcfg = WALK_CONFIGS[kind]
         self.policy = MLPPolicy(policy_path or POLICY_DIR / f"{kind}_walk.npz")
         self.default = np.tile(np.array(self.wcfg.default), 4)
@@ -70,6 +76,7 @@ class RLWalker(TrotController):
         self.action[:] = 0
         self.target_q = self.default.copy()
         self.clock = 0.0
+        self.pending = []
 
     def set_command(self, vx, vy, wz):
         lo = [r[0] for r in self.wcfg.cmd_range]
@@ -80,11 +87,18 @@ class RLWalker(TrotController):
         q = self.d.qpos[self.free_qpos + 3:self.free_qpos + 7]
         v = self.d.qvel
         grav = _quat_rotate_inv(q, np.array([0, 0, -1.0]))
-        angvel = v[self.free_dof + 3:self.free_dof + 6]
+        angvel = v[self.free_dof + 3:self.free_dof + 6].copy()
+        jq, jv = self.d.qpos[self.qa].copy(), v[self.da].copy()
+        if self.realistic:                     # IMU and joint encoder noise
+            u = lambda k: self.rng.uniform(-1, 1, k)
+            angvel += NOISE.ang_vel * u(3)
+            grav = grav + NOISE.gravity * u(3)
+            jq += NOISE.joint_pos * u(12)
+            jv += NOISE.joint_vel * u(12)
         ph = 2 * np.pi * self.gphase
         return np.concatenate([
             angvel * 0.25, grav, self.cmd * np.array([2.0, 2.0, 0.25]),
-            self.d.qpos[self.qa] - self.default, v[self.da] * 0.05, self.last_action,
+            jq - self.default, jv * 0.05, self.last_action,
             [np.sin(ph), np.cos(ph)],
         ])
 
@@ -98,7 +112,11 @@ class RLWalker(TrotController):
             self.cmd += dv
             a = np.clip(self.policy(self._observe()), -5, 5)
             self.last_action = a
-            self.action = a
+            self.pending.append([self.delay, a])
+        for p in self.pending:
+            p[0] -= dt
+        while self.pending and self.pending[0][0] <= 0:
+            self.action = self.pending.pop(0)[1]
         self.gphase = (self.gphase + dt / self.period) % 1.0
         ref = reference_q(self.cfg.kind, self.cmd[None], np.array([self.gphase]))[0]
         self.target_q = ref + self.wcfg.action_scale * self.action

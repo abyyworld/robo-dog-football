@@ -12,9 +12,9 @@ from robo_dog_football.rl.match_env import BatchMLP, MatchEnv
 from robo_dog_football.rl.soccer2d import scripted_actions
 
 
-def evaluate(policy_path, n=256, steps=600, seed=7, opponent=None):
+def evaluate(policy_path, n=256, steps=600, seed=7, opponent=None, realistic=True):
     """Returns goals for/against per robot the policy plays, falls, and sim minutes."""
-    env = MatchEnv(n, 8, seed)
+    env = MatchEnv(n, 8, seed, realistic=realistic)
     pol = BatchMLP(policy_path)
     opp = BatchMLP(opponent) if opponent else None
     side = (np.arange(n) % 2)                 # policy plays home (Go2) in even envs, away (A2) in odd
@@ -56,8 +56,10 @@ def main():
     ap.add_argument("--opponent", default="", help="another policy .npz instead of the hand-written player")
     ap.add_argument("--steps", type=int, default=600)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--ideal", action="store_true", help="no noise, delays or weather variation")
     a = ap.parse_args()
-    gf, ga, falls, minutes = evaluate(a.policy, steps=a.steps, seed=a.seed, opponent=a.opponent or None)
+    gf, ga, falls, minutes = evaluate(a.policy, steps=a.steps, seed=a.seed, opponent=a.opponent or None,
+                                      realistic=not a.ideal)
     for s, name in ((0, "Go2"), (1, "A2")):
         print(f"policy on {name}: {int(gf[s])} - {int(ga[s])} over {minutes:.0f} min, "
               f"policy-robot falls/min {falls[s] / minutes:.2f}")

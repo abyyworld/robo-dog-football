@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .rl.soccer2d import MAX_BACK, MAX_FWD, MAX_SIDE, MAX_YAW, L, W, to_body, to_world
+from .rl.soccer2d import MAX_BACK, MAX_FWD, MAX_SIDE, MAX_YAW, L, W, to_body
 from .rl_walker import MLPPolicy
 
 POLICY = Path(__file__).resolve().parent.parent.parent / "policies" / "player.npz"
@@ -27,18 +27,15 @@ class RLPlayer:
     def _observe(self, match):
         s, o = self.side, 1 - self.side
         sgn = 1.0 if s == 0 else -1.0
-        me, op = match.robots[s], match.robots[o]
-        x, y, yaw = me.pose()
-        xo, yo, yawo = op.pose()
+        me = match.robots[s]
+        (x, y, yaw), ball, bvel, (xo, yo, yawo), vo_w = match.perceived(s)
         p = np.array([x, y]) * sgn
         po = np.array([xo, yo]) * sgn
         yaw_m = yaw + (0 if s == 0 else np.pi)
         yawo_m = yawo + (0 if s == 0 else np.pi)
         v, wz = me.base_vel()
-        vo, _ = op.base_vel()
-        vo_world = to_world(vo[None], np.array([yawo]))[0] * sgn
-        ball, bvel = match.ball()
-        b, bv = ball[:2] * sgn, bvel[:2] * sgn
+        vo_world = vo_w * sgn
+        b, bv = ball * sgn, bvel * sgn
         yy = np.array([yaw_m])
 
         def rel(q):

@@ -4,6 +4,9 @@ from pathlib import Path
 
 import mujoco
 
+from . import realism
+from .realism import Conditions
+
 ASSETS = Path(__file__).resolve().parent.parent.parent / "assets"
 
 # Pitch size (metres). Goals sit on the short ends at x = +-HALF_LENGTH.
@@ -30,6 +33,18 @@ def _robot_spec(kind: str) -> mujoco.MjSpec:
     return spec
 
 
+def prepare_robot(spec: mujoco.MjSpec, kind: str, cond: Conditions, actuation: str = "torque",
+                  gains=None, **motor_kw) -> None:
+    """Real motors (DC motor model with battery voltage, current limit and winding heat) and
+    feet with the friction of the pitch surface."""
+    realism.set_motors(spec, kind, "pd" if actuation == "pd" else "torque", cond, gains, **motor_kw)
+    realism.set_joints(spec, kind)
+    mu = realism.SURFACES[cond.surface].foot_friction
+    for g in spec.geoms:
+        if g.classname.name == "foot":
+            g.friction = [mu, g.friction[1], g.friction[2]]
+
+
 def _add_jersey(body: mujoco.MjsBody, kind: str, colour) -> None:
     """A coloured plate on the robot's back so teams are easy to tell apart."""
     if kind == "go2":
@@ -42,14 +57,18 @@ def _add_jersey(body: mujoco.MjsBody, kind: str, colour) -> None:
     )
 
 
-def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep=0.001) -> mujoco.MjModel:
-    """pd_gains: optional {kind: (kp, kd)}. If given, the robots get position (PD) actuators
-    and the implicit integrator, as in walking-policy training; otherwise torque motors."""
+def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep=0.001,
+          cond: Conditions | None = None) -> mujoco.MjModel:
+    """pd_gains: optional {kind: (kp, kd)}. If given, ctrl is a joint position target and the
+    motor driver runs the PD loop (as in walking-policy training); otherwise ctrl is a joint
+    torque request. Either way the DC motor model limits what the joint actually gets.
+    cond: weather, pitch surface and battery charge (realism.Conditions)."""
+    cond = cond or Conditions()
     spec = mujoco.MjSpec()
     spec.modelname = "robo_dog_football"
     spec.option.timestep = timestep
-    if pd_gains:
-        spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    realism.set_world(spec, cond)
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     spec.option.impratio = 10
     spec.visual.global_.offwidth = 1920
@@ -77,7 +96,8 @@ def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep
     wb.add_light(pos=[0, 0, 6], dir=[0, 0, -1], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL, castshadow=True,
                  diffuse=[0.6, 0.6, 0.6])
     wb.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[12, 12, 0.1],
-                material="grass", friction=[1.0, 0.01, 0.005], condim=3)
+                material="grass", friction=[realism.SURFACES[cond.surface].foot_friction, 0.01, 0.005],
+                condim=3)
 
     white = [0.95, 0.95, 0.95, 1]
     line = dict(type=mujoco.mjtGeom.mjGEOM_BOX, rgba=white, contype=0, conaffinity=0, group=1)
@@ -123,12 +143,12 @@ def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep
         wb.add_geom(size=[GOAL_DEPTH / 2, GOAL_HALF_WIDTH, 0.01],
                     pos=[x0 + side * GOAL_DEPTH / 2, 0, GOAL_HEIGHT], **net)
 
-    # Ball: a light, slightly bouncy sphere with rolling resistance.
+    # Ball: size 5, hollow shell, air drag and spin lift, bounce and rolling resistance of
+    # the pitch surface (see realism.py).
     ball = wb.add_body(name="ball", pos=[0, 0, BALL_RADIUS])
     ball.add_freejoint(name="ball")
-    ball.add_geom(name="ball", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[BALL_RADIUS, 0, 0],
-                  mass=0.35, rgba=[1, 1, 1, 1], condim=6, priority=2,
-                  friction=[0.7, 0.01, 0.002], solref=[-20000, -6])
+    realism.make_ball_geom(ball.add_geom(name="ball", type=mujoco.mjtGeom.mjGEOM_SPHERE,
+                                         rgba=[1, 1, 1, 1]), cond)
     for k, (axis, rgba) in enumerate((([1, 0, 0], [0.1, 0.1, 0.1, 1]),)):
         ball.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[BALL_RADIUS * 0.45, 0, 0],
                       pos=[BALL_RADIUS * 0.62, 0, 0], rgba=rgba, contype=0, conaffinity=0,
@@ -144,13 +164,9 @@ def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep
     ):
         child = _robot_spec(kind)
         if pd_gains:
-            kp, kd = pd_gains[kind]
-            for act in child.actuators:
-                lim = act.ctrlrange.copy()
-                act.set_to_position(kp=kp, kv=kd)
-                act.forcerange = lim
-                act.forcelimited = True
-                act.ctrllimited = False
+            prepare_robot(child, kind, cond, "pd", pd_gains[kind])
+        else:
+            prepare_robot(child, kind, cond, "torque")
         root = child.worldbody.first_body()
         root.pos = [0, 0, 0]
         _add_jersey(root, kind, colour)

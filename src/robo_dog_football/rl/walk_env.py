@@ -11,8 +11,9 @@ import mujoco
 import numpy as np
 from mujoco import rollout
 
-from .. import scene
+from .. import realism, scene
 from ..gait import CONFIGS as GAIT
+from ..realism import NOISE, Conditions
 from .reference import reference_q, stance_mask
 
 LEG_ORDER = ("FL", "FR", "RL", "RR")
@@ -45,21 +46,21 @@ CALF = {"go2": 0.213, "a2": 0.275}
 FOOT_R = {"go2": 0.022, "a2": 0.032}
 
 
-def build_model(kind: str, kp: float, kd: float, sim_dt: float) -> mujoco.MjModel:
-    """Robot alone on a flat floor, with PD position actuators and foot sensors."""
+def build_model(kind: str, kp: float, kd: float, sim_dt: float, cond: Conditions | None = None,
+                **motor_kw) -> mujoco.MjModel:
+    """Robot alone on a flat floor, with real motors (DC motor model, driver PD loop),
+    the pitch surface, air, and foot and torque sensors."""
+    cond = cond or Conditions()
     spec = scene._robot_spec(kind)
     spec.option.timestep = sim_dt
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     spec.option.impratio = 10
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    realism.set_world(spec, cond)
+    mu = realism.SURFACES[cond.surface].foot_friction
     spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05],
-                            friction=[1.0, 0.01, 0.005])
-    for act in spec.actuators:
-        lim = act.ctrlrange.copy()
-        act.set_to_position(kp=kp, kv=kd)
-        act.forcerange = lim
-        act.forcelimited = True
-        act.ctrllimited = False
+                            friction=[mu, 0.01, 0.005])
+    scene.prepare_robot(spec, kind, cond, "pd", (kp, kd), **motor_kw)
     for leg in LEG_ORDER:
         calf = spec.body(f"{leg}_calf")
         calf.add_site(name=f"{leg}_foot", pos=[0, 0, -CALF[kind]], size=[FOOT_R[kind] + 0.008, 0, 0])
@@ -72,6 +73,10 @@ def build_model(kind: str, kp: float, kd: float, sim_dt: float) -> mujoco.MjMode
     for leg in LEG_ORDER:
         spec.add_sensor(name=f"{leg}_vel", type=mujoco.mjtSensor.mjSENS_FRAMELINVEL,
                         objtype=mujoco.mjtObj.mjOBJ_SITE, objname=f"{leg}_foot")
+    for leg in LEG_ORDER:
+        for part in ("hip", "thigh", "calf"):
+            spec.add_sensor(name=f"{leg}_{part}_tau", type=mujoco.mjtSensor.mjSENS_ACTUATORFRC,
+                            objtype=mujoco.mjtObj.mjOBJ_ACTUATOR, objname=f"{leg}_{part}")
     return spec.compile()
 
 
@@ -87,7 +92,7 @@ class WalkEnv:
     obs_dim = 47
     act_dim = 12
 
-    def __init__(self, kind="go2", num_envs=1024, nthread=10, seed=0):
+    def __init__(self, kind="go2", num_envs=1024, nthread=10, seed=0, realistic=True):
         self.cfg = c = WALK_CONFIGS[kind]
         self.kind, self.n = kind, num_envs
         self.rng = np.random.default_rng(seed)
@@ -96,8 +101,9 @@ class WalkEnv:
         self.datas = [mujoco.MjData(m) for _ in range(nthread)]
         self.roll = rollout.Rollout(nthread=nthread)
         self.nstate = mujoco.mj_stateSize(m, mujoco.mjtState.mjSTATE_FULLPHYSICS)
-        assert self.nstate == 1 + m.nq + m.nv, "unexpected state layout"
-        self.qo, self.vo = 1, 1 + m.nq
+        assert self.nstate == 1 + m.nq + m.nv + m.na, "unexpected state layout"
+        self.qo, self.vo, self.ao = 1, 1 + m.nq, 1 + m.nq + m.nv
+        self.realistic = realistic
         # joint/actuator index maps in policy order (FL, FR, RL, RR) x (hip, thigh, calf)
         self.jq = np.array([m.jnt_qposadr[m.joint(f"{l}_{p}_joint").id]
                             for l in LEG_ORDER for p in ("hip", "thigh", "calf")])
@@ -107,6 +113,8 @@ class WalkEnv:
                                  for l in LEG_ORDER for p in ("hip", "thigh", "calf")])
         self.default = np.tile(np.array(c.default), 4)
         self.tau_lim = m.actuator_forcerange[self.act_idx, 1]
+        self.tau_sens = np.array([m.sensor_adr[m.sensor(f"{l}_{p}_tau").id]
+                                  for l in LEG_ORDER for p in ("hip", "thigh", "calf")])
         self.jnt_lo = m.jnt_range[[m.joint(f"{l}_{p}_joint").id for l in LEG_ORDER
                                    for p in ("hip", "thigh", "calf")], 0]
         self.jnt_hi = m.jnt_range[[m.joint(f"{l}_{p}_joint").id for l in LEG_ORDER
@@ -123,24 +131,41 @@ class WalkEnv:
         mujoco.mj_getState(m, d, self.state0, mujoco.mjtState.mjSTATE_FULLPHYSICS)
 
         n = num_envs
-        # domain randomisation: a pool of model variants (friction, payload, motor gains)
+        # domain randomisation: a pool of model variants. Each has its own weather, pitch
+        # surface and battery charge (so motor top speed), motor strength and constant, PD
+        # gains, payload, joint friction, damping and rotor inertia.
         self.variants = []
         base_id = m.body(BASE[kind]).id
-        for k in range(16):
-            mv = build_model(kind, c.kp, c.kd, c.sim_dt)
-            if k:
-                mv.geom_friction[:, 0] *= self.rng.uniform(0.5, 1.25)
-                mv.body_mass[base_id] *= self.rng.uniform(0.85, 1.25)
-                g = self.rng.uniform(0.85, 1.15)
-                mv.actuator_gainprm[:, 0] *= g
-                mv.actuator_biasprm[:, 1] *= g
+        nvar = 32
+        for k in range(nvar):
+            if k == 0 or not realistic:
+                mv = build_model(kind, c.kp, c.kd, c.sim_dt)
+            else:
+                r = self.rng
+                cond = realism.random_conditions(r)
+                cond.wind = (0.0, 0.0)
+                mv = build_model(kind, c.kp, c.kd, c.sim_dt, cond,
+                                 strength=r.uniform(0.85, 1.05), k_scale=r.uniform(0.92, 1.08))
+                mv.geom_friction[:, 0] *= r.uniform(0.75, 1.25)
+                mv.body_mass[base_id] *= r.uniform(0.9, 1.25)
+                mv.body_ipos[base_id] += r.uniform(-0.03, 0.03, 3)
+                g = r.uniform(0.9, 1.1)
+                mv.actuator_gainprm[:, 4] *= g          # kp
+                mv.actuator_gainprm[:, 6] *= r.uniform(0.85, 1.15)  # kd
+                mv.actuator_gainprm[:, 0] *= r.uniform(0.9, 1.1)    # winding resistance
+                dof = slice(6, None)
+                mv.dof_frictionloss[dof] *= r.uniform(0.5, 1.5)
+                mv.dof_damping[dof] *= r.uniform(0.7, 1.3)
+                mv.dof_armature[dof] *= r.uniform(0.8, 1.2)
             self.variants.append(mv)
-        self.models = [self.variants[i % 16] for i in range(n)]
+        self.models = [self.variants[i % nvar] for i in range(n)]
+        self.delay = np.zeros(n, dtype=int)
         self.st_out = np.zeros((n, c.decimation, self.nstate))
         self.sens_out = np.zeros((n, c.decimation, m.nsensordata))
         self.state = np.tile(self.state0, (n, 1))
         self.ctrl = np.zeros((n, m.nu))
         self.last_action = np.zeros((n, 12))
+        self.last_action2 = np.zeros((n, 12))
         self.last_qd = np.zeros((n, 12))
         self.cmd = np.zeros((n, 3))
         self.cmd_s = np.zeros((n, 3))      # slew-limited command that the reference gait follows
@@ -177,11 +202,17 @@ class WalkEnv:
         s[:, self.vo:self.vo + 6] = self.rng.uniform(-0.3, 0.3, (len(idx), 6))
         self.state[idx] = s
         self.last_action[idx] = 0
+        self.last_action2[idx] = 0
         self.last_qd[idx] = 0
         self.steps[idx] = 0
         self.air[idx] = 0
         self.phase[idx] = self.rng.random(len(idx))
         self.ctrl[idx] = self.default
+        if self.realistic:
+            # motors start warm or cold; control delay of 1 to 8 physics steps (4 to 32 ms)
+            s[:, self.ao:] = self.rng.uniform(0, 40, (len(idx), self.m.na))
+            self.state[idx] = s
+            self.delay[idx] = self.rng.integers(1, 9, len(idx))
         self._sample_cmd(idx)
         self.cmd_s[idx] = 0.0
 
@@ -196,10 +227,18 @@ class WalkEnv:
         quat = q[:, 3:7]
         grav = quat_rotate_inv(quat, np.tile([0, 0, -1.0], (len(q), 1)))
         angvel = v[:, 3:6]                     # free joint angular velocity is in body frame
+        jq, jv = q[:, self.jq], v[:, self.jv]
+        if self.realistic:                     # IMU and encoder noise
+            u = lambda *sh: self.rng.uniform(-1, 1, sh)
+            n = len(q)
+            angvel = angvel + NOISE.ang_vel * u(n, 3)
+            grav = grav + NOISE.gravity * u(n, 3)
+            jq = jq + NOISE.joint_pos * u(n, 12)
+            jv = jv + NOISE.joint_vel * u(n, 12)
         ph = 2 * np.pi * self.phase
         return np.concatenate([
             angvel * 0.25, grav, self.cmd_s * np.array([2.0, 2.0, 0.25]),
-            q[:, self.jq] - self.default, v[:, self.jv] * 0.05, self.last_action,
+            jq - self.default, jv * 0.05, self.last_action,
             np.sin(ph)[:, None], np.cos(ph)[:, None],
         ], 1).astype(np.float32)
 
@@ -213,8 +252,13 @@ class WalkEnv:
         ctrl = np.zeros((self.n, c.decimation, m.nu))
         for k in range(c.decimation):
             ph = (self.phase + (k + 1) * c.sim_dt / self.period) % 1.0
-            target = reference_q(self.kind, self.cmd_s, ph) + c.action_scale * action
-            ctrl[:, k, self.act_idx] = target
+            ref = reference_q(self.kind, self.cmd_s, ph)
+            target = ref + c.action_scale * action
+            # control delay of d physics steps: substep k still runs the action from one
+            # (k < d) or two (k < d - decimation) policy steps ago
+            d = self.delay[:, None]
+            a = np.where(k < d - c.decimation, self.last_action2, np.where(k < d, self.last_action, action))
+            ctrl[:, k, self.act_idx] = ref + c.action_scale * a
         self.roll.rollout(self.models, self.datas, np.ascontiguousarray(self.state),
                           ctrl,
                           nstep=c.decimation, skip_checks=True, state=self.st_out,
@@ -232,7 +276,8 @@ class WalkEnv:
         touch = sens[:, :, 0:4].max(1) > 1.0
         foot_z = sens[:, -1, 4:16].reshape(-1, 4, 3)[:, :, 2]
         foot_v = sens[:, -1, 16:28].reshape(-1, 4, 3)
-        tau = np.clip(c.kp * (target - jq) - c.kd * jv, -self.tau_lim, self.tau_lim)
+        tau = sens[:, -1, self.tau_sens]          # torque the motors actually delivered
+        power = np.sum(np.clip(tau * jv, 0, None), 1)  # positive mechanical power, W
 
         cmd = self.cmd_s
         moving = np.linalg.norm(cmd, axis=1) > 0.1
@@ -259,6 +304,7 @@ class WalkEnv:
             "orient": -5.0 * np.sum(grav[:, :2] ** 2, 1),
             "height": -20.0 * (height - c.base_height) ** 2,
             "torque": -2e-4 * np.sum((tau / self.tau_lim * 25) ** 2, 1),
+            "power": -2e-4 * power * (25.0 / self.tau_lim.max()),
             "act_rate": -0.01 * np.sum((action - self.last_action) ** 2, 1),
             "joint_acc": -2.5e-7 * np.sum(((jv - self.last_qd) / self.dt) ** 2, 1),
             "air": 1.0 * air_rew,
@@ -269,6 +315,7 @@ class WalkEnv:
             "limits": -2.0 * limits,
         }
         r = sum(terms.values())
+        self.last_action2 = self.last_action
         self.last_action = action
         self.last_qd = jv
 
@@ -283,7 +330,7 @@ class WalkEnv:
         self.push_timer -= self.dt
         pidx = np.nonzero(self.push_timer < 0)[0]
         if len(pidx):
-            self.state[pidx, self.vo:self.vo + 2] += self.rng.uniform(-0.8, 0.8, (len(pidx), 2))
+            self.state[pidx, self.vo:self.vo + 2] += self.rng.uniform(-1.3, 1.3, (len(pidx), 2))
             self.push_timer[pidx] = self.rng.uniform(4, 8, len(pidx))
         self.cmd_timer -= self.dt
         self._sample_cmd(np.nonzero(self.cmd_timer < 0)[0])
