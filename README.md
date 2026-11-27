@@ -4,7 +4,7 @@ Two robot dogs play 1v1 football in MuJoCo: a Unitree **Go2** (blue) against a U
 They are the same two models as our real robots, so the code is laid out to move onto them later.
 
 Videos:
-- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, bumpy turf, sensor noise and offsets, delays, limited camera view), RL player on the Go2 vs hand-written player on the A2, 14 C with 2 m/s wind
+- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, bumpy turf, sensor noise and offsets, delays, rendered head cameras with a ball detector), RL player on the Go2 vs hand-written player on the A2, 62 s
 - [videos/match_selfplay.mp4](videos/match_selfplay.mp4): RL player (self-play, fine-tuned in full physics) on the Go2 vs hand-written player on the A2, both on RL walking
 - [videos/match_rl.mp4](videos/match_rl.mp4): hand-written players on RL walking
 - [videos/match_scripted.mp4](videos/match_scripted.mp4): first version, everything hand-written
@@ -283,6 +283,40 @@ robots see the ball about 80 % of the time.
 Head to head (before the last walker update) the vision-trained player beat the previous one
 124 - 70.
 
+**Third round: tested in the full match loop.** The batched training matches said the
+vision-trained player won about 64 % of goals, but in the full match (1 ms physics, rendered
+cameras) it lost: 15 - 29 and 12 - 31 over 60 one-minute matches, nearly all as the A2. Logging
+the play before each goal found the cause. The referee re-dropped the ball at the centre
+whenever it rolled slower than about 1 m/s for 6 s, which happened all the time; the robots
+did not see the re-drop, and the RL player, which had never learned to search, stood at the
+sideline facing away from the ball for 10 s or more. The hand-written player turns to look
+after 1 s. Ruled out on the way: camera vs fast vision model, decision rate (10 vs 50 Hz),
+1 ms vs 4 ms physics, falls.
+
+Fixes, now the same in training and in the match: the referee only re-drops a ball that stays
+within 30 cm for 10 s; the RL player turns on the spot when it has not seen the ball for 2 s;
+the hand-written player in training is the same as in the match (10 % faster than before,
+keeps clear of the other robot, right of way for the robot on the ball); a robot counts as
+fallen past 60 degrees of tilt in both. Then 100 iterations of full-physics fine-tuning
+(iteration 50 kept).
+
+| Full match loop vs the hand-written player (one-minute matches, half on each robot) | Goals for - against |
+|---|---|
+| Previous player, before the fixes (60 matches, rendered cameras) | 15 - 29 |
+| Previous player, after the fixes (40 matches) | 9 - 10 |
+| New player (`player.npz`, 100 matches) | 25 - 17 (60 %) |
+| Hand-written against itself (40 matches) | 13 goals in all |
+
+Goals are rare in the full match (about one every two to three minutes), so these samples are
+small. The previous player is kept as `player_vis.npz`.
+
+```bash
+uv run python scripts/eval_camera_matches.py --matches 60 --workers 10          # full match loop, rendered cameras
+uv run python scripts/eval_camera_matches.py --vision model --matches 100       # same with the fast vision model
+uv run python scripts/eval_camera_matches.py --policy scripted --matches 40     # hand-written vs hand-written
+uv run --group rl python scripts/finetune_player.py --init player_ft_cam --tag _final --iters 100
+```
+
 ```bash
 uv run --group rl python scripts/train_walk.py --robot go2 --iters 400 --resume policies/go2_walk_ideal.pt --tag _real
 uv run --group rl python scripts/train_player.py --iters 150 --resume policies/player_2d.pt --tag _real
@@ -321,5 +355,7 @@ assets/a2   Unitree A2 from unitreerobotics/unitree_mujoco (BSD-3-Clause)
   real one averages under 180 W.
 - Try the walking policies on the real robots.
 - Train the full-physics stage with more self-play against itself, not only fixed opponents.
+- The RL Go2 falls more in the full match than in training (about 1 a minute); train the
+  walkers in contact with the other robot and the ball.
 - Real kicks with a front leg, instead of pushing the ball.
 - Bridge to the real robots: ball and robot tracking plus `SportClient.Move`.
