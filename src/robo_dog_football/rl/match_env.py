@@ -11,7 +11,8 @@ from mujoco import rollout
 
 from .. import realism, scene
 from ..gait import CONFIGS as GAIT
-from ..realism import (BACKLASH, ENCODER_BIAS, GYRO_BIAS, LOOK_AFTER, LOOK_YAW_RATE, NOISE, RECOVERY_TIME,
+from ..realism import (BACKLASH, ENCODER_BIAS, GYRO_BIAS, LOCALISATION, LOOK_AFTER, LOOK_YAW_RATE, NOISE,
+                       RECOVERY_TIME,
                        STUCK_RADIUS, STUCK_TIME, VISION, BallTracker,
                        Conditions, ball_visible)
 from ..rl_walker import POLICY_DIR
@@ -198,6 +199,14 @@ class MatchEnv:
             self.gyro_bias[idx] = r.uniform(-GYRO_BIAS, GYRO_BIAS, (k, 2, 3))
         self._snapshot(idx)
         self.track.reset(idx, self.ball()[0][idx, None, :2])
+        if not hasattr(self, "loc_err"):
+            self.loc_err = np.zeros((self.n, 2, 3))     # each robot's own pose error (x, y, yaw)
+            self.lost_off = np.zeros((self.n, 2, 3))
+            self.lost_t = np.zeros((self.n, 2))
+        # just placed for kickoff: it takes a moment to find itself
+        k = len(idx)
+        self.lost_t[idx] = self.rng.uniform(0.5, 1.5, (k, 2)) * LOCALISATION.settle_time
+        self.lost_off[idx] = self._lost_offsets((k, 2))
         if not hasattr(self, "stuck_t"):
             self.stuck_t = np.zeros(self.n)
             self.stuck_anchor = np.zeros((self.n, 2))
@@ -207,6 +216,37 @@ class MatchEnv:
         self.last_pact[idx] = 0
         self.steps[idx] = 0
         self.falls[idx] = 0
+
+    # ---- self-localisation (fast model of localization.py) ------------------
+    def _lost_offsets(self, shape):
+        r = self.rng
+        ang = r.uniform(-np.pi, np.pi, shape)
+        d = r.uniform(0.5, 2.0, shape)
+        return np.stack([d * np.cos(ang), d * np.sin(ang), r.normal(0, 0.8, shape)], -1)
+
+    def _update_localisation(self, dt):
+        n = self.n
+        loc = LOCALISATION
+        kind = self.kind
+        sd = np.stack([np.array(loc.pos_sd)[kind], np.array(loc.pos_sd)[kind], np.array(loc.yaw_sd)[kind]], -1)
+        self.loc_err = self.rng.normal(0, 1, (n, 2, 3)) * sd
+        start = (self.lost_t <= 0) & (self.rng.random((n, 2)) < np.array(loc.lost_rate)[kind] / 60 * dt)
+        if start.any():
+            self.lost_t[start] = self.rng.exponential(np.array(loc.lost_time)[kind][start])
+            self.lost_off[start] = self._lost_offsets(start.sum())
+        lost = self.lost_t > 0
+        self.loc_err[lost] += self.lost_off[lost]
+        self.lost_t = np.maximum(self.lost_t - dt, 0.0)
+
+    def _belief(self, s, p_world, v_world=None):
+        """A measurement relative to robot s (camera, lidar), in the frame robot s believes in."""
+        pos, _ = self.robot_xy_yaw()
+        e = self.loc_err[:, s]
+        own = pos[:, s]
+        p = own + e[:, :2] + to_world(p_world - own, e[:, 2])
+        if v_world is None:
+            return p
+        return p, to_world(v_world, e[:, 2])
 
     # ---- observations ---------------------------------------------------
     def _snapshot(self, idx=slice(None)):
@@ -235,11 +275,15 @@ class MatchEnv:
         vel = self.robot_vel(yaw)
         if self.realistic:
             g = self.rng.normal
-            own = pos[:, me] + g(0, NOISE.self_pos, (n, 2))
-            yme = yaw[:, me] + g(0, NOISE.self_yaw, n)
-            po_w = self.seen_pos[:, op] + g(0, NOISE.opp_pos, (n, 2))
-            yop = self.seen_yaw[:, op] + g(0, NOISE.opp_yaw, n)
-            vo_w = self.seen_vel[:, op] + g(0, NOISE.ball_vel, (n, 2))
+            loc = LOCALISATION
+            vk = self.kind[:, me]
+            e = self.loc_err[:, me]
+            own = pos[:, me] + e[:, :2]
+            yme = yaw[:, me] + e[:, 2]
+            po_w, vo_w = self._belief(me, self.seen_pos[:, op], self.seen_vel[:, op])
+            po_w = po_w + g(0, 1, (n, 2)) * np.array(loc.opp_sd)[vk][:, None]
+            yop = self.seen_yaw[:, op] + e[:, 2] + g(0, 1, n) * np.array(loc.opp_yaw_sd)[vk]
+            vo_w = vo_w + g(0, 1, (n, 2)) * np.array(loc.opp_vel_sd)[vk][:, None]
             b, bv = self.track.pos[:, me], self.track.vel[:, me]
         else:
             own, yme, po_w, yop = pos[:, me], yaw[:, me], pos[:, op], yaw[:, op]
@@ -278,8 +322,13 @@ class MatchEnv:
         v.ball, v.bvel = b[:, :2].copy(), bv[:, :2].copy()
         if self.realistic:      # the hand-written player sees through the same cameras
             g = self.rng.normal
-            v.pos = v.pos.copy()
-            v.pos[:, :] += g(0, NOISE.self_pos, v.pos.shape)
+            # each robot's own belief: its position and heading, and where it sees the other
+            v.pos, v.yaw = v.pos.copy() + self.loc_err[:, :, :2], v.yaw + self.loc_err[:, :, 2]
+            loc = LOCALISATION
+            v.opp_pos = np.zeros_like(v.pos)
+            for s in (0, 1):
+                v.opp_pos[:, s] = (self._belief(s, self.seen_pos[:, 1 - s])
+                                   + g(0, 1, (self.n, 2)) * np.array(loc.opp_sd)[self.kind[:, s]][:, None])
             v.realistic, v.track = True, self.track
         v.kind = self.kind
         return v
@@ -376,6 +425,7 @@ class MatchEnv:
             self.down = np.maximum(self.down - wdt, 0.0)
         self._snapshot()
         if self.realistic:
+            self._update_localisation(self.player_dt)
             body_r = np.array(VISION.body_r)
             for s in (0, 1):
                 o = 1 - s
@@ -383,7 +433,8 @@ class MatchEnv:
                                          self.seen_pos[:, o], body_r[self.kind[:, o]],
                                          np.array(VISION.blind)[self.kind[:, s]], self.rng)
                 dec = np.array([c.rolling_decel for c in self.conds])[np.arange(n) % len(self.conds)]
-                self.track.update(vis, dist, self.seen_ball, self.seen_bvel, self.player_dt, dec, side=s)
+                bb, bbv = self._belief(s, self.seen_ball, self.seen_bvel)
+                self.track.update(vis, dist, bb, bbv, self.player_dt, dec, side=s)
         # referee: a ball that stays in one small area too long is dropped again at the centre
         b2 = self.ball()[0][:, :2]
         moved = np.linalg.norm(b2 - self.stuck_anchor, axis=-1) > STUCK_RADIUS

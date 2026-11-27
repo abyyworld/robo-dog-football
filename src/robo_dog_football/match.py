@@ -23,7 +23,7 @@ NAMES = {"go2": "GO2", "a2": "A2"}
 class Match:
     def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted"),
                  cond: Conditions | None = None, realistic=True, vision="camera", decide_hz=None,
-                 physics="fine"):
+                 physics="fine", localise=True):
         self.cond = cond or Conditions()
         # how often the hand-written player decides (None: every control step, 50 Hz)
         self.decide_dt = 1.0 / decide_hz if decide_hz else 0.0
@@ -82,6 +82,14 @@ class Match:
         self.pause = 0.0          # seconds left of the post-goal celebration
         self.banner = None
         self.stuck_timer = 0.0
+        # self-localisation from lidar, leg odometry and the goal colours (localization.py);
+        # without it each robot is told its true position (with small noise)
+        self.loc = None
+        if self.realistic and localise:
+            from .localization import Localizer
+            self.loc = Localizer(self.m, self.d, self.robots, self.kinds, ("home/", "away/"), self.rng)
+            if self.camera is not None:
+                self.camera.on_goal = self.loc.add_goal_sighting
         self.kickoff()
 
     # ---- game flow ------------------------------------------------------
@@ -92,6 +100,8 @@ class Match:
         self.place_ball([0.0, self.rng.uniform(-0.3, 0.3)])
         self.track.reset(slice(None), self.ball()[0][:2])
         self.down = [0.0, 0.0]
+        if getattr(self, "loc", None) is not None:
+            self.loc.kickoff()          # game controller: "you have been placed in your half"
         for p in self.players:
             if p.mode != "rl":
                 p.mode = "approach"
@@ -138,6 +148,10 @@ class Match:
         if not self.realistic:
             ball, bvel, robots = self.seen[-1]
             return own, ball, bvel, robots[1 - side][0], robots[1 - side][1]
+        ball, bvel = self.track.pos[0, side], self.track.vel[0, side]
+        if self.loc is not None:          # its own estimates, from lidar, odometry and camera
+            opp, opp_v = self.loc.opponent(side)
+            return self.loc.pose(side), ball, bvel, opp, opp_v
         _, _, robots = self._delayed()
         g = self.rng.normal
         own = own + np.array([g(0, NOISE.self_pos), g(0, NOISE.self_pos), g(0, NOISE.self_yaw)])
@@ -146,6 +160,20 @@ class Match:
         return (own, ball, bvel,
                 opp + np.array([g(0, NOISE.opp_pos), g(0, NOISE.opp_pos), g(0, NOISE.opp_yaw)]),
                 opp_v + g(0, NOISE.ball_vel, 2))
+
+    def _model_goal_sightings(self, dt):
+        """Without rendered cameras: each robot sees a goal net when it is in the camera's view."""
+        self._goal_timer = getattr(self, "_goal_timer", 0.0) - dt
+        if self._goal_timer > 0:
+            return
+        self._goal_timer += 1.0 / 15
+        for r in range(2):
+            x, y, yaw = self.robots[r].pose()
+            for sign in (-1, 1):
+                gx = sign * (scene.HALF_LENGTH + scene.GOAL_DEPTH / 2)
+                b = (np.arctan2(-y, gx - x) - yaw + np.pi) % (2 * np.pi) - np.pi
+                if abs(b) < VISION.cam_fov / 2 - 0.1 and self.rng.random() < 0.9:
+                    self.loc.add_goal_sighting(r, sign, float(b))
 
     def _delayed(self):
         lag = int(round(NOISE.perception_delay * 50))
@@ -161,18 +189,28 @@ class Match:
             kind_s = 0 if self.kinds[s] == "go2" else 1
             vis, dist = ball_visible(own[None, :2], own[None, 2], ball[None], opp[None, :2],
                                      np.array([VISION.body_r[kind_o]]), VISION.blind[kind_s], self.rng)
-            self.track.update(vis, dist, ball[None], bvel[None], dt, decel, side=s)
+            b, bv = ball, bvel
+            if self.loc is not None:      # seen relative to the robot: in its believed frame
+                b, bv = self.loc.to_belief(s, ball, bvel)
+            self.track.update(vis, dist, b[None], bv[None], dt, decel, side=s)
 
     def step_control(self, dt):
         """Called at the player rate: decide velocity commands."""
         self._snapshot()
+        if self.loc is not None:
+            self.loc.step(dt)
+            if self.camera is None:
+                self._model_goal_sightings(dt)
         if self.camera is not None:
             dets = self.camera.step(self.time, dt, self.ball()[0])
             for s, det in enumerate(dets):
                 if det is None:
                     self.track.predict(dt, self.cond.rolling_decel, s)
                 elif det[0]:
-                    self.track.detection(s, True, det[1], det[2])
+                    p, v = det[1], det[2]
+                    if self.loc is not None:
+                        p, v = self.loc.to_belief(s, p, v)
+                    self.track.detection(s, True, p, v)
                 else:
                     self.track.predict(dt, self.cond.rolling_decel, s)
                     self.track.detection(s, False)
@@ -281,6 +319,23 @@ class Recorder:
         self.look[:2] += 0.04 * (focus - self.look[:2])
         self.cam.lookat[:] = self.look
         self.r.update_scene(match.d, self.cam)
+        if match.loc is not None:
+            # where each robot believes it is: a ring and a heading line in its team colour
+            sc = self.r.scene
+            for i, colour in enumerate((scene.TEAM_COLOURS["blue"], scene.TEAM_COLOURS["red"])):
+                x, y, yaw = match.loc.pose(i)
+                if sc.ngeom + 2 > sc.maxgeom:
+                    break
+                rgba = np.array(colour[:3] + [0.8], np.float32)
+                mujoco.mjv_initGeom(sc.geoms[sc.ngeom], mujoco.mjtGeom.mjGEOM_CYLINDER,
+                                    np.array([0.32, 0.004, 0.0]), np.array([x, y, 0.012]),
+                                    np.eye(3).ravel(), rgba * np.array([1, 1, 1, 0.45], np.float32))
+                sc.ngeom += 1
+                c, s_ = np.cos(yaw), np.sin(yaw)
+                mujoco.mjv_initGeom(sc.geoms[sc.ngeom], mujoco.mjtGeom.mjGEOM_BOX,
+                                    np.array([0.22, 0.025, 0.006]), np.array([x + 0.22 * c, y + 0.22 * s_, 0.016]),
+                                    np.array([c, -s_, 0, s_, c, 0, 0, 0, 1.0]), rgba)
+                sc.ngeom += 1
         img = Image.fromarray(self.r.render())
         draw = ImageDraw.Draw(img)
         h, a = (NAMES[k] for k in match.kinds)
@@ -295,6 +350,11 @@ class Recorder:
         sw = draw.textlength(sub, font=self.small)
         draw.text(((img.width - sw) / 2, 72), sub, font=self.small, fill=(255, 255, 255),
                   stroke_width=2, stroke_fill=(0, 0, 0))
+        if match.loc is not None:
+            note = "rings: where each robot thinks it is (lidar, leg odometry, goal colours)"
+            nw = draw.textlength(note, font=self.small)
+            draw.text(((img.width - nw) / 2, 98), note, font=self.small, fill=(255, 255, 255),
+                      stroke_width=2, stroke_fill=(0, 0, 0))
         mins, secs = divmod(int(match.time), 60)
         draw.text((24, 22), f"{mins}:{secs:02d}", font=self.font, fill=(255, 255, 255),
                   stroke_width=3, stroke_fill=(0, 0, 0))

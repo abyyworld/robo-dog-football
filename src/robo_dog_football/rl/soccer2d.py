@@ -322,7 +322,8 @@ def scripted_actions(env: Soccer2D, side, mode, opp_dribbling=None):
     speed = np.where(mode, maxv, np.clip(1.4 * dist, 0, maxv))
     vw = to_t / dist[:, None] * np.minimum(speed, 3 * dist)[:, None]
     # keep a safe distance from the other robot, unless dribbling with right of way
-    opp = env.pos[:, 1 - side] * sgn
+    opp_seen = getattr(env, "opp_pos", None)       # where this robot sees the other one
+    opp = (opp_seen[:, side] if opp_seen is not None else env.pos[:, 1 - side]) * sgn
     away = p - opp
     gap = np.linalg.norm(away, axis=-1) + 1e-9
     ua = away / gap[:, None]

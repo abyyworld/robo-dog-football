@@ -198,6 +198,24 @@ class SensorNoise:
 
 NOISE = SensorNoise()
 
+
+@dataclass(frozen=True)
+class Localisation:
+    """Fast model of the full self-localisation and lidar opponent tracking (localization.py),
+    used in training; fitted by scripts/calibrate_localization.py. Per robot kind (go2, a2)."""
+    pos_sd: tuple = (0.03, 0.03)        # m per axis, own position, normal play
+    yaw_sd: tuple = (0.01, 0.01)        # rad, own heading
+    lost_rate: tuple = (0.5, 0.4)       # times per minute the estimate jumps off (over 0.5 m)
+    lost_time: tuple = (0.2, 1.2)       # s, until it finds itself again
+    settle_time: float = 0.5            # s after each kickoff placement before it knows where it is
+    opp_sd: tuple = (0.22, 0.08)        # m per axis, the other robot's position, by the viewer's kind
+    opp_yaw_sd: tuple = (1.5, 0.8)      # rad, the other robot's heading (a lidar slice of a robot
+                                        # is nearly symmetric, so this is poor)
+    opp_vel_sd: tuple = (0.38, 0.26)    # m/s
+
+
+LOCALISATION = Localisation()
+
 # Per-robot offsets that stay fixed during a match: joint encoder calibration (mjlab uses
 # +/-0.015 rad) and gyro bias (EST).
 ENCODER_BIAS = 0.015    # rad

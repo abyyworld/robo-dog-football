@@ -53,12 +53,26 @@ class CameraDetector:
         self.last = [None, None]          # last detection per robot (time, xy) for velocity
         self.vel = [np.zeros(2), np.zeros(2)]
         self.stats = []                   # (robot, distance, error) of each detection
+        # goal nets, by colour: blue goal at x = -L (sign -1), red goal at x = +L (sign +1)
+        rgba = model.geom_rgba
+        nets = [i for i in range(model.ngeom) if model.geom_bodyid[i] == 0 and abs(rgba[i, 3] - 0.35) < 0.01]
+        self.nets = {-1: np.array([i for i in nets if rgba[i, 2] > rgba[i, 0]]),
+                     +1: np.array([i for i in nets if rgba[i, 0] > rgba[i, 2]])}
+        self.on_goal = None               # callback(robot, colour sign, bearing) for localisation
 
     def _detect(self, r, true_ball):
         m, d = self.m, self.d
         self.renderer.update_scene(d, camera=self.cams[r])
         seg = self.renderer.render()
-        mask = (seg[..., 1] == mujoco.mjtObj.mjOBJ_GEOM) & np.isin(seg[..., 0], self.ball_geoms)
+        is_geom = seg[..., 1] == mujoco.mjtObj.mjOBJ_GEOM
+        if self.on_goal is not None:
+            # a goal net seen in the image (found by its colour on a real robot): its bearing
+            for sign, ids in self.nets.items():
+                nm = is_geom & np.isin(seg[..., 0], ids)
+                if nm.sum() > 150:
+                    u = np.nonzero(nm)[1].mean()
+                    self.on_goal(r, sign, float(-np.arctan((u - WIDTH / 2) / self.f)))
+        mask = is_geom & np.isin(seg[..., 0], self.ball_geoms)
         n = mask.sum()
         if n == 0:
             return None

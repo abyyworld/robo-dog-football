@@ -4,7 +4,7 @@ Two robot dogs play 1v1 football in MuJoCo: a Unitree **Go2** (blue) against a U
 They are the same two models as our real robots, so the code is laid out to move onto them later.
 
 Videos:
-- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, bumpy turf, sensor noise and offsets, delays, rendered head cameras with a ball detector), RL player on the Go2 vs hand-written player on the A2, 62 s
+- [videos/match_realistic.mp4](videos/match_realistic.mp4): the current version on realistic physics (motors, battery, heat, air, bumpy turf, sensor noise and offsets, delays, rendered head cameras with a ball detector, self-localisation from lidar and odometry: the coloured rings show where each robot thinks it is), RL player on the Go2 vs hand-written player on the A2, 45 s
 - [videos/match_selfplay.mp4](videos/match_selfplay.mp4): RL player (self-play, fine-tuned in full physics) on the Go2 vs hand-written player on the A2, both on RL walking
 - [videos/match_rl.mp4](videos/match_rl.mp4): hand-written players on RL walking
 - [videos/match_scripted.mp4](videos/match_scripted.mp4): first version, everything hand-written
@@ -83,10 +83,11 @@ prints each model next to its target.
 | Rain | `--wet`: foot grip x0.8, the ball skids further (rolling slowdown x0.75), bounces less and soaks up 5 % water (EST) | rubber on concrete 0.6 to 0.85 dry, 0.45 to 0.75 wet |
 | Ball pressure | `--ball-pressure` 0.6 to 1.1 bar (the legal range): softer ball, less bounce | IFAB Laws of the Game |
 | Sensors | IMU and joint encoder noise, as used for Go2 sim-to-real (legged_gym, Isaac Lab, mjlab), plus a fixed per-robot encoder calibration offset and gyro bias | joint angle 0.01 rad, joint speed 1.5 rad/s, gyro 0.2 rad/s, gravity 0.05; encoder offset up to 0.015 rad (mjlab); gyro bias 0.02 rad/s (EST) |
-| Vision | Each robot has a front camera on its head (120 degree view, tilted 10 degrees down). In matches it renders real images 15 times a second; a detector finds the ball in them (MuJoCo's segmentation image stands in for a trained detector such as YOLO, missing balls under about 12 px wide), and the ball's position comes from casting a ray from the camera onto the ground, with a 0.5 degree camera tilt error from the IMU (EST). The opponent is seen all round by lidar. When the ball is out of sight each robot keeps a guess (last sighting, rolling on and slowing down) and knows how long ago it saw it; the hand-written player turns on the spot to look for it after 1 s, the RL player after 2 s. Training uses a fast model fitted to the camera detector (`scripts/calibrate_vision.py`): per-axis error 0.5 cm + 1.9 cm x distance^2, 97 % detection in view, and a blind zone in front of the feet (0.45 m Go2, 0.7 m A2) where the ball is under the camera | Go2 front camera 120 degrees, 1280x720, and L1 lidar 360 x 90 degrees, 0.05 to 30 m ([unitree.com/go2](https://www.unitree.com/go2/), [RoboStore](https://robostore.com/blogs/news/go2-edu-robot-advanced-sensors-4d-lidar-and-ai-computing-power-for-true-autonomy)); the A2 has front and rear lidars |
+| Vision | Each robot has a front camera on its head (120 degree view, tilted 10 degrees down). In matches it renders real images 15 times a second; a detector finds the ball in them (MuJoCo's segmentation image stands in for a trained detector such as YOLO, missing balls under about 12 px wide), and the ball's position comes from casting a ray from the camera onto the ground, with a 0.5 degree camera tilt error from the IMU (EST). The ball's position is measured relative to the robot, so it lands in the frame the robot believes it is in. When the ball is out of sight each robot keeps a guess (last sighting, rolling on and slowing down) and knows how long ago it saw it; the hand-written player turns on the spot to look for it after 1 s, the RL player after 2 s. Training uses a fast model fitted to the camera detector (`scripts/calibrate_vision.py`): per-axis error 0.5 cm + 1.9 cm x distance^2, 97 % detection in view, and a blind zone in front of the feet (0.45 m Go2, 0.7 m A2) where the ball is under the camera | Go2 front camera 120 degrees, 1280x720, and L1 lidar 360 x 90 degrees, 0.05 to 30 m ([unitree.com/go2](https://www.unitree.com/go2/), [RoboStore](https://robostore.com/blogs/news/go2-edu-robot-advanced-sensors-4d-lidar-and-ai-computing-power-for-true-autonomy)); the A2 has front and rear lidars |
 | Falls | A robot tilted over 60 degrees has fallen; it stays out of play for 3 s while it gets up (Unitree recovery stand, EST) | |
 | Gearbox backlash | The encoders sit on the motors, before the gearbox, so the joint angle they report is off by half the backlash in the direction of the load (0.2 degree backlash, EST) | |
-| Delays | 4 to 32 ms from policy to motors; the players see the ball and the opponent through a camera 0.1 s late, with 5 cm ball and 8 cm robot position noise, and know their own position to 3 cm | walk-these-ways and DribbleBot use 30 ms action lag; DribbleBot camera 20 to 60 ms; quadruped goalkeeper 80 to 100 ms and 5 cm ball noise |
+| Self-localisation and the other robot | Nobody is told where they are (see "Finding itself" below): leg odometry, a lidar and the coloured goal nets, combined in a particle filter that also handles being picked up and moved. The other robot is found in the lidar points that do not fit the pitch map | Go2 L1 lidar 360 x 90 degrees, +-2 cm; A2 front and rear lidars |
+| Delays | 4 to 32 ms from policy to motors; the players see the ball through a camera 0.1 s late | walk-these-ways and DribbleBot use 30 ms action lag; DribbleBot camera 20 to 60 ms; quadruped goalkeeper 80 to 100 ms and 5 cm ball noise |
 | Mass | A2 base +1.93 kg so the robot weighs the official 42 kg with batteries | unitree.com/a2 |
 
 Set the conditions for a match:
@@ -117,6 +118,57 @@ players must track it from memory.
 What cannot be done in simulation: Unitree publishes no A2 motor, battery-resistance or
 heat data, so those numbers are estimates until they are measured on our robots. The tools
 for that are ready (see "Measuring our robots" below).
+
+## Finding itself (self-localisation and the kidnapped robot problem)
+
+The robots are not told where they are. Each one works it out (`localization.py`):
+
+- **Leg odometry**: how far the walking controller thinks the body moved, with a per-robot
+  scale error of up to 5 %, noise from foot slip, and a gyro yaw drift (EST).
+- **Lidar**: real ray casts in MuJoCo from the Go2's L1 on its head and the A2's front and
+  rear lidars, 360 returns per scan at 10 Hz with 2 cm noise. Each robot uses the slice of its
+  3D scan 25 cm above the ground (levelled with the IMU), which cuts the boards, goal nets and
+  the other robot; its own body is masked out. The Go2's body hides about a third of its view.
+- **Particle filter** (Monte Carlo localisation): thousands of guesses of (x, y, heading),
+  moved by odometry and scored against a map of the boards and goals. While lost it uses
+  5000 guesses and a loose match, then 400 and a tight match once it has locked on.
+- **Goal colours**: the pitch looks the same turned round, so the lidar cannot tell the ends
+  apart. The camera can: the blue and red goal nets give a bearing to a known goal. A few
+  guesses are always kept on the mirror image, so a robot with the ends swapped corrects itself.
+- **Kidnapped robot**: if the scans suddenly fit much worse than they have been (it was
+  carried, knocked over or slid), the filter scores 20 000 random poses against the current
+  scan and adds the best 1500 as new guesses, and keeps adding random ones until the fit is
+  back (augmented MCL with sensor resetting). At kickoff the referee's game controller tells
+  each robot it has been placed in its own half, as in RoboCup, and nothing more.
+- **The other robot**: lidar points more than 18 cm from any wall or net are clustered; the
+  biggest cluster is the other robot. Its heading comes from the cluster's long axis and its
+  motion (poor: a slice of a robot looks much the same from both ends).
+
+Test (`scripts/kidnap_test.py`): every 15 s one robot is picked up and put down somewhere
+random, facing any way, without being told.
+
+| | Result |
+|---|---|
+| Random kidnaps (40) | all recovered, median 0.2 s, 90 % within 0.8 s |
+| Kidnapped onto the mirror image (40), where the lidar sees exactly the same | 39 recovered, median 0.2 s; 1 stayed on the wrong end |
+| Same with rendered cameras finding the goal nets in real images (20) | all recovered, median 0.2 s, 90 % within 0.4 s |
+| Normal play, own position | median 2 cm, 90 % within 3 to 6 cm; heading 0.1 degree |
+| Normal play, where it sees the other robot | Go2 sees the A2 to 26 cm (it sees the A2's legs), A2 sees the Go2 to 9 cm |
+
+With self-localisation on, the player from the previous round still beats the hand-written
+player 21 - 11 (66 %) over 60 full one-minute matches, so it keeps working when nobody tells
+it where it is. Retraining it for 100 iterations on the fast localisation model below did
+not help (13 - 10 and 12 - 11 for the last two checkpoints), so the player was kept.
+
+Training uses a fast model of all this, fitted by `scripts/calibrate_localization.py`: 3 cm
+own-position noise, the measured rate and length of lost spells, a short settling time after
+each kickoff, and the measured errors on the other robot.
+
+```bash
+uv run python scripts/kidnap_test.py --matches 10 --seconds 90
+uv run python scripts/kidnap_test.py --matches 10 --seconds 90 --mirror
+uv run python scripts/calibrate_localization.py
+```
 
 ## Measuring our robots
 
@@ -335,6 +387,7 @@ uv run python scripts/walk_batch_check.py --robot go2                    # walki
 src/robo_dog_football/
   realism.py     motors, battery, heat, air, pitch surfaces, ball, sensor noise and delays
   vision.py      head cameras and the camera-based ball detector
+  localization.py lidar, leg odometry, particle filter (self-localisation), opponent from lidar
   scene.py       pitch, goals, ball, cameras; attaches both robots
   gait.py        hand-written trot walking controller (velocity command -> torques)
   rl_walker.py   learned walking controller (same interface)
