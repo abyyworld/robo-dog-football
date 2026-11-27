@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--torch-threads", type=int, default=2)
     ap.add_argument("--resume", default="")
     ap.add_argument("--tag", default="", help="suffix for output files")
+    ap.add_argument("--lr", type=float, default=1e-3, help="starting learning rate")
+    ap.add_argument("--max-lr", type=float, default=1e-2, help="cap for the adaptive learning rate")
     ap.add_argument("--ideal", action="store_true", help="no motor/battery/weather randomisation, noise or delay")
     args = ap.parse_args()
 
@@ -44,7 +46,7 @@ def main():
     torch.set_num_threads(args.torch_threads)
     env = WalkEnv(args.robot, args.envs, args.threads, args.seed, realistic=not args.ideal)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    ppo = PPO(env, device=dev)
+    ppo = PPO(env, device=dev, lr=args.lr, max_lr=args.max_lr)
     print("device", dev, flush=True)
     out = ROOT / "policies"
     out.mkdir(exist_ok=True)

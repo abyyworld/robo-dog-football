@@ -10,7 +10,7 @@ import numpy as np
 
 from .gait import LEGS, TrotController
 from .gait import CONFIGS as GAIT
-from .realism import ENCODER_BIAS, GYRO_BIAS, NOISE
+from .realism import BACKLASH, ENCODER_BIAS, GYRO_BIAS, NOISE
 from .rl.reference import reference_q
 from .rl.walk_env import WALK_CONFIGS
 
@@ -98,6 +98,7 @@ class RLWalker(TrotController):
             angvel += NOISE.ang_vel * u(3) + self.gyro_bias
             grav = grav + NOISE.gravity * u(3)
             jq += NOISE.joint_pos * u(12) + self.enc_bias
+            jq -= 0.5 * BACKLASH * np.sign(self.d.actuator_force[self.acts])
             jv += NOISE.joint_vel * u(12)
         ph = 2 * np.pi * self.gphase
         return np.concatenate([
@@ -124,5 +125,8 @@ class RLWalker(TrotController):
         self.gphase = (self.gphase + dt / self.period) % 1.0
         ref = reference_q(self.cfg.kind, self.cmd[None], np.array([self.gphase]))[0]
         self.target_q = ref + self.wcfg.action_scale * self.action
+        if getattr(self, "pd_mode", False):    # the motor driver runs the PD loop
+            self.d.ctrl[self.acts] = self.target_q
+            return
         tau = self.wcfg.kp * (self.target_q - self.d.qpos[self.qa]) - self.wcfg.kd * self.d.qvel[self.da]
         self.d.ctrl[self.acts] = np.clip(tau, self.lo, self.hi)

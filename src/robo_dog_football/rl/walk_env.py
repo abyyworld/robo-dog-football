@@ -13,7 +13,7 @@ from mujoco import rollout
 
 from .. import realism, scene
 from ..gait import CONFIGS as GAIT
-from ..realism import ENCODER_BIAS, GYRO_BIAS, NOISE, Conditions
+from ..realism import BACKLASH, ENCODER_BIAS, GYRO_BIAS, NOISE, Conditions
 from .reference import reference_q, stance_mask
 
 LEG_ORDER = ("FL", "FR", "RL", "RR")
@@ -161,6 +161,7 @@ class WalkEnv:
         self.delay = np.zeros(n, dtype=int)
         self.enc_bias = np.zeros((n, 12))
         self.gyro_bias = np.zeros((n, 3))
+        self.last_tau = np.zeros((n, 12))
         self.st_out = np.zeros((n, c.decimation, self.nstate))
         self.sens_out = np.zeros((n, c.decimation, m.nsensordata))
         self.state = np.tile(self.state0, (n, 1))
@@ -236,7 +237,8 @@ class WalkEnv:
             n = len(q)
             angvel = angvel + NOISE.ang_vel * u(n, 3) + self.gyro_bias
             grav = grav + NOISE.gravity * u(n, 3)
-            jq = jq + NOISE.joint_pos * u(n, 12) + self.enc_bias
+            jq = (jq + NOISE.joint_pos * u(n, 12) + self.enc_bias
+                  - 0.5 * BACKLASH * np.sign(self.last_tau))
             jv = jv + NOISE.joint_vel * u(n, 12)
         ph = 2 * np.pi * self.phase
         return np.concatenate([
@@ -280,6 +282,7 @@ class WalkEnv:
         foot_z = sens[:, -1, 4:16].reshape(-1, 4, 3)[:, :, 2]
         foot_v = sens[:, -1, 16:28].reshape(-1, 4, 3)
         tau = sens[:, -1, self.tau_sens]          # torque the motors actually delivered
+        self.last_tau = tau
         power = np.sum(np.clip(tau * jv, 0, None), 1)  # positive mechanical power, W
 
         cmd = self.cmd_s

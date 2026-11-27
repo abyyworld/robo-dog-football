@@ -11,7 +11,8 @@ from mujoco import rollout
 
 from .. import realism, scene
 from ..gait import CONFIGS as GAIT
-from ..realism import (ENCODER_BIAS, GYRO_BIAS, NOISE, RECOVERY_TIME, VISION, BallTracker,
+from ..realism import (BACKLASH, ENCODER_BIAS, GYRO_BIAS, LOOK_AFTER, LOOK_YAW_RATE, NOISE, RECOVERY_TIME,
+                       STUCK_RADIUS, STUCK_TIME, VISION, BallTracker,
                        Conditions, ball_visible)
 from ..rl_walker import POLICY_DIR
 from .reference import reference_q
@@ -197,6 +198,11 @@ class MatchEnv:
             self.gyro_bias[idx] = r.uniform(-GYRO_BIAS, GYRO_BIAS, (k, 2, 3))
         self._snapshot(idx)
         self.track.reset(idx, self.ball()[0][idx, None, :2])
+        if not hasattr(self, "stuck_t"):
+            self.stuck_t = np.zeros(self.n)
+            self.stuck_anchor = np.zeros((self.n, 2))
+        self.stuck_t[idx] = 0.0
+        self.stuck_anchor[idx] = self.ball()[0][idx, :2]
         self.down[idx] = 0
         self.last_pact[idx] = 0
         self.steps[idx] = 0
@@ -289,7 +295,9 @@ class MatchEnv:
             u = lambda *sh: self.rng.uniform(-1, 1, sh)
             ang = ang + NOISE.ang_vel * u(self.n, 3) + self.gyro_bias[:, r]
             grav = grav + NOISE.gravity * u(self.n, 3)
-            jq = jq + NOISE.joint_pos * u(self.n, 12) + self.enc_bias[:, r]
+            # backlash: load direction from the PD error of the last command
+            load = np.sign(self.ctrl[:, -1, self.act[r]] - s[:, self.qo + self.jq[r]])
+            jq = jq + NOISE.joint_pos * u(self.n, 12) + self.enc_bias[:, r] - 0.5 * BACKLASH * load
             jv = jv + NOISE.joint_vel * u(self.n, 12)
         ph = 2 * np.pi * self.phase[:, r]
         return np.concatenate([
@@ -309,6 +317,10 @@ class MatchEnv:
         n = self.n
         self.cmd[:, 0] = self._to_cmd(act0, 0)
         self.cmd[:, 1] = self._to_cmd(act1, 1)
+        if self.realistic:
+            # lost the ball for too long: turn on the spot to find it (as in the match)
+            lost = self.track.since > LOOK_AFTER["rl"]
+            self.cmd[lost] = [0.0, 0.0, LOOK_YAW_RATE]
         self.last_pact[:, 0] = np.clip(act0, -1, 1)
         self.last_pact[:, 1] = np.clip(act1, -1, 1)
         b_old = self.ball()[0][:, 0].copy()
@@ -368,9 +380,20 @@ class MatchEnv:
             for s in (0, 1):
                 o = 1 - s
                 vis, dist = ball_visible(self.seen_pos[:, s], self.seen_yaw[:, s], self.seen_ball,
-                                         self.seen_pos[:, o], body_r[self.kind[:, o]])
+                                         self.seen_pos[:, o], body_r[self.kind[:, o]],
+                                         np.array(VISION.blind)[self.kind[:, s]], self.rng)
                 dec = np.array([c.rolling_decel for c in self.conds])[np.arange(n) % len(self.conds)]
                 self.track.update(vis, dist, self.seen_ball, self.seen_bvel, self.player_dt, dec, side=s)
+        # referee: a ball that stays in one small area too long is dropped again at the centre
+        b2 = self.ball()[0][:, :2]
+        moved = np.linalg.norm(b2 - self.stuck_anchor, axis=-1) > STUCK_RADIUS
+        self.stuck_anchor[moved] = b2[moved]
+        self.stuck_t = np.where(moved, 0.0, self.stuck_t + self.player_dt)
+        o = np.nonzero((self.stuck_t > STUCK_TIME) & (goal == 0))[0]
+        if len(o):
+            self.place_ball(o, np.zeros(len(o)), self.rng.uniform(-0.5, 0.5, len(o)))
+            self.stuck_anchor[o] = self.ball()[0][o, :2]
+            self.stuck_t[o] = 0.0
         self.steps += 1
         self.falls += fell.sum(1)
         b = self.ball()[0]

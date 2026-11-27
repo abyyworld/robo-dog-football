@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .rl.soccer2d import MAX_BACK, MAX_FWD, MAX_SIDE, MAX_YAW, L, W, to_body
+from .realism import LOOK_AFTER, LOOK_YAW_RATE
 from .rl_walker import MLPPolicy
 
 POLICY = Path(__file__).resolve().parent.parent.parent / "policies" / "player.npz"
@@ -60,4 +61,6 @@ class RLPlayer:
             k = KIND_ID[match.kinds[self.side]]
             vx = a[0] * MAX_FWD[k] if a[0] > 0 else a[0] * MAX_BACK
             self.cmd = (vx, a[1] * MAX_SIDE, a[2] * MAX_YAW)
+        if match.realistic and match.track.since[0, self.side] > LOOK_AFTER["rl"]:
+            return (0.0, 0.0, LOOK_YAW_RATE)    # lost the ball: turn on the spot to find it
         return self.cmd

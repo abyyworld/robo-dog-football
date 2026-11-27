@@ -168,6 +168,8 @@ def build(home_kind: str = "go2", away_kind: str = "a2", pd_gains=None, timestep
             prepare_robot(child, kind, cond, "pd", pd_gains[kind])
         else:
             prepare_robot(child, kind, cond, "torque")
+        from .vision import add_cameras
+        add_cameras(child, kind)
         root = child.worldbody.first_body()
         root.pos = [0, 0, 0]
         _add_jersey(root, kind, colour)

@@ -13,7 +13,8 @@ import numpy as np
 from . import realism, scene
 from .gait import TrotController
 from .player import Player
-from .realism import NOISE, RECOVERY_TIME, VISION, BallTracker, Conditions, ball_visible
+from .realism import (LOOK_AFTER, LOOK_YAW_RATE, NOISE, RECOVERY_TIME, STUCK_RADIUS, STUCK_TIME, VISION,
+                      BallTracker, Conditions, ball_visible)
 
 NOSE = {"go2": 0.33, "a2": 0.42}
 NAMES = {"go2": "GO2", "a2": "A2"}
@@ -21,10 +22,23 @@ NAMES = {"go2": "GO2", "a2": "A2"}
 
 class Match:
     def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted"),
-                 cond: Conditions | None = None, realistic=True):
+                 cond: Conditions | None = None, realistic=True, vision="camera", decide_hz=None,
+                 physics="fine"):
         self.cond = cond or Conditions()
+        # how often the hand-written player decides (None: every control step, 50 Hz)
+        self.decide_dt = 1.0 / decide_hz if decide_hz else 0.0
+        self.decide_timer = [0.0, 0.0]
         self.realistic = realistic
-        self.m = scene.build(home, away, cond=self.cond)
+        # "fine": 1 ms steps, the walker sends torques (default, most accurate).
+        # "train": the training env's settings (4 ms steps, the motor driver runs the PD loop).
+        self.pd_mode = physics == "train"
+        if self.pd_mode:
+            from .rl.walk_env import WALK_CONFIGS
+            gains = {k: (WALK_CONFIGS[k].kp, WALK_CONFIGS[k].kd) for k in (home, away)}
+            self.m = scene.build(home, away, pd_gains=gains, timestep=WALK_CONFIGS[home].sim_dt,
+                                 cond=self.cond)
+        else:
+            self.m = scene.build(home, away, cond=self.cond)
         self.d = mujoco.MjData(self.m)
         self.rng = np.random.default_rng(seed)
         self.kinds = (home, away)
@@ -32,6 +46,8 @@ class Match:
             from .rl_walker import RLWalker
             self.robots = [RLWalker(self.m, self.d, "home/", home, realistic=realistic, seed=seed),
                            RLWalker(self.m, self.d, "away/", away, realistic=realistic, seed=seed + 1)]
+            for r in self.robots:
+                r.pd_mode = self.pd_mode
         else:
             self.robots = [TrotController(self.m, self.d, "home/", home),
                            TrotController(self.m, self.d, "away/", away)]
@@ -40,6 +56,13 @@ class Match:
         # what each robot's camera saw, 50 Hz, for perception delay
         self.seen = deque(maxlen=50)
         self.track = BallTracker((1, 2), self.rng)   # each robot's belief about the ball
+        # "camera": rendered camera images and a detector (vision.py); "model": the fast
+        # view-cone model used in training (realism.ball_visible)
+        self.vision = vision if realistic else "model"
+        self.camera = None
+        if self.vision == "camera":
+            from .vision import CameraDetector
+            self.camera = CameraDetector(self.m, self.d, ("home/", "away/"), self.rng)
         self.down = [0.0, 0.0]                        # seconds left of a fall recovery
         speeds = [getattr(r, "wcfg", None) and r.wcfg.cmd_range[0][1] * 0.9 or r.cfg.max_v[0]
                   for r in self.robots]
@@ -135,25 +158,40 @@ class Match:
         for s in (0, 1):
             (own, _), (opp, _) = robots[s], robots[1 - s]
             kind_o = 0 if self.kinds[1 - s] == "go2" else 1
+            kind_s = 0 if self.kinds[s] == "go2" else 1
             vis, dist = ball_visible(own[None, :2], own[None, 2], ball[None], opp[None, :2],
-                                     np.array([VISION.body_r[kind_o]]))
+                                     np.array([VISION.body_r[kind_o]]), VISION.blind[kind_s], self.rng)
             self.track.update(vis, dist, ball[None], bvel[None], dt, decel, side=s)
 
     def step_control(self, dt):
         """Called at the player rate: decide velocity commands."""
         self._snapshot()
-        if self.realistic:
+        if self.camera is not None:
+            dets = self.camera.step(self.time, dt, self.ball()[0])
+            for s, det in enumerate(dets):
+                if det is None:
+                    self.track.predict(dt, self.cond.rolling_decel, s)
+                elif det[0]:
+                    self.track.detection(s, True, det[1], det[2])
+                else:
+                    self.track.predict(dt, self.cond.rolling_decel, s)
+                    self.track.detection(s, False)
+        elif self.realistic:
             self._update_vision(dt)
         for i, (robot, player) in enumerate(zip(self.robots, self.players)):
             if self.pause > 0 or self.down[i] > 0:     # celebrating, or getting up after a fall
                 robot.set_command(0, 0, 0)
                 continue
-            if self.realistic and not hasattr(player, "act_match") and self.track.since[0, i] > 1.0:
-                robot.set_command(0, 0, 1.2)           # hand-written player lost the ball: look around
+            if self.realistic and not hasattr(player, "act_match") and self.track.since[0, i] > LOOK_AFTER["scripted"]:
+                robot.set_command(0, 0, LOOK_YAW_RATE)  # hand-written player lost the ball: look around
                 continue
             if hasattr(player, "act_match"):
                 robot.set_command(*player.act_match(self, dt))
                 continue
+            self.decide_timer[i] -= dt
+            if self.decide_timer[i] > 0:
+                continue                               # keep the last command
+            self.decide_timer[i] += self.decide_dt
             own, ball, bvel, other, _ = self.perceived(i)
             other_drib = self.players[1 - i].mode == "dribble"
             ball3 = np.array([ball[0], ball[1], scene.BALL_RADIUS])
@@ -170,7 +208,8 @@ class Match:
                 self.step_control(steps_per_ctrl * dt)
             for robot, pw in zip(self.robots, self.power):
                 robot.step(dt)
-                pw.limit(self.d)
+                if not self.pd_mode:
+                    pw.limit(self.d)
             mujoco.mj_step(self.m, self.d)
             for pw in self.power:
                 pw.step(self.m, self.d, dt)
@@ -194,16 +233,17 @@ class Match:
                             self.down[i] = RECOVERY_TIME
                 if k % steps_per_ctrl == 0:
                     b = self.ball()[0][:2]
-                    if np.linalg.norm(b - last_ball) < 0.02:
-                        self.stuck_timer += steps_per_ctrl * dt
-                    else:
+                    if np.linalg.norm(b - last_ball) > STUCK_RADIUS:
+                        last_ball = b                  # the ball got away: start a new window
                         self.stuck_timer = 0.0
-                    last_ball = b
+                    else:
+                        self.stuck_timer += steps_per_ctrl * dt
                     bz = self.ball()[0]
                     out = (abs(bz[0]) > scene.HALF_LENGTH + scene.GOAL_DEPTH + 0.2
                            or abs(bz[1]) > scene.HALF_WIDTH + 0.2 or bz[2] > 1.5)
-                    if self.stuck_timer > 6.0 or out:
+                    if self.stuck_timer > STUCK_TIME or out:
                         self.place_ball([0.0, self.rng.uniform(-0.5, 0.5)])
+                        last_ball = self.ball()[0][:2]
                         self.stuck_timer = 0.0
             if on_frame is not None and k % steps_per_frame == 0:
                 on_frame(self)
@@ -303,6 +343,8 @@ def main():
                     help="starting battery charge, 0 to 1")
     ap.add_argument("--wet", action="store_true", help="rain: less grip, ball skids and soaks up water")
     ap.add_argument("--ball-pressure", type=float, default=0.8, help="ball inflation, bar (0.6 to 1.1 legal)")
+    ap.add_argument("--vision", default="camera", choices=["camera", "model"],
+                    help="camera: rendered images and a ball detector; model: the fast view-cone model")
     ap.add_argument("--ideal", action="store_true", help="no sensor noise, delays or perception limits")
     args = ap.parse_args()
 
@@ -312,7 +354,7 @@ def main():
     if args.home == args.away:
         cond.soc = {args.home: min(args.battery)}
     match = Match(args.home, args.away, args.seed, args.walker, (args.home_player, args.away_player),
-                  cond=cond, realistic=not args.ideal)
+                  cond=cond, realistic=not args.ideal, vision=args.vision)
     if args.view:
         import time
 

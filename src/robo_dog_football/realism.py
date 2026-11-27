@@ -133,6 +133,8 @@ class Surface:
     ball_restitution: float    # bounce of a correctly inflated ball dropped on the surface
     bumps: float = 0.0      # m, std of ground height (smooth bumps about 0.5 m across)
     sink: float = 0.0005    # m, how far a standing robot's foot presses into the surface
+    crown: float = 0.0      # drainage fall from the centre line to the touchlines (1/100 = 0.01)
+    divots: float = 0.0     # small pits per m^2 (6 to 10 cm across, 1 to 3 cm deep)
 
 
 # Ball roll: FIFA turf test, 4 to 10 m from a 1 m ramp (3.2 m/s) gives 0.5 to 1.3 m/s^2;
@@ -144,14 +146,20 @@ class Surface:
 # 11 mm (about 8 mm typical); a robot foot is much lighter than the test mass, so the sink
 # targets here are smaller (EST). Bumps: no published planarity figure found, EST: well kept
 # turf is within a few mm, natural grass is lumpier.
+# Drainage: outdoor pitches fall from the centre line to the sides, typically 1:200 to 1:100
+# (EST from common pitch construction guidance). Divots and mud are EST.
 SURFACES = {
     "turf": Surface(foot_friction=0.9, ball_rolling_decel=0.8, ball_restitution=0.63,
-                    bumps=0.003, sink=0.004),
+                    bumps=0.003, sink=0.004, crown=0.005),
     "grass": Surface(foot_friction=0.75, ball_rolling_decel=1.0, ball_restitution=0.6,
-                     bumps=0.006, sink=0.006),
+                     bumps=0.006, sink=0.006, crown=0.008, divots=0.3),
     "indoor": Surface(foot_friction=1.0, ball_rolling_decel=0.3, ball_restitution=0.8,
                       bumps=0.0, sink=0.0005),
+    # a worn, muddy grass pitch: slippery, soft, the ball sticks and barely bounces
+    "mud": Surface(foot_friction=0.45, ball_rolling_decel=2.0, ball_restitution=0.3,
+                   bumps=0.01, sink=0.015, crown=0.008, divots=1.0),
 }
+SURFACE_ODDS = {"turf": 0.35, "grass": 0.35, "indoor": 0.2, "mud": 0.1}   # for training
 
 # Rain: wet rubber grips less (rubber on concrete 0.6 to 0.85 dry, 0.45 to 0.75 wet, so about
 # x0.8), a wet ball skids further on turf and bounces less, and soaks up some water (EST).
@@ -194,9 +202,18 @@ NOISE = SensorNoise()
 # +/-0.015 rad) and gyro bias (EST).
 ENCODER_BIAS = 0.015    # rad
 GYRO_BIAS = 0.02        # rad/s
+# Gearbox backlash: the encoder sits on the motor, before the planetary gearbox, so the joint
+# angle it reports is off by up to half the backlash, in the direction of the load torque.
+# Backlash of a small planetary stage about 0.2 deg at the output (EST).
+BACKLASH = 0.0035       # rad
 
 # A fallen robot runs Unitree's recovery stand before it can play again (EST, about 3 s).
 RECOVERY_TIME = 3.0
+# a robot that has not seen the ball for this long stops and turns on the spot to find it
+LOOK_AFTER = {"scripted": 1.0, "rl": 2.0}
+LOOK_YAW_RATE = 1.2        # rad/s
+# referee: a ball that stays within STUCK_RADIUS for STUCK_TIME is dropped again at the centre
+STUCK_RADIUS, STUCK_TIME = 0.3, 10.0
 
 
 @dataclass(frozen=True)
@@ -207,22 +224,32 @@ class Vision:
     front and rear lidars), so always seen on this pitch."""
     cam_fov: float = float(np.deg2rad(120.0))
     cam_range: float = 8.0           # m, EST: a 22 cm ball is about 17 px wide at 8 m
-    ball_noise: float = 0.02         # m at 0 m
-    ball_noise_per_m: float = 0.015  # m per m of distance (EST, single-camera range error)
+    # Fitted to the rendered-camera detector (scripts/calibrate_vision.py): per-axis position
+    # error 0.5 cm + 1.86 cm x distance^2 (a 0.5 degree camera tilt error and uneven ground
+    # throw far balls off), 97 % detection when in view, and a blind zone in front of the
+    # feet under the camera's view (the ball is not seen closer than this ahead of the robot).
+    ball_noise: float = 0.005        # m
+    ball_noise_d2: float = 0.0186    # m per m^2 of distance
+    detect_rate: float = 0.97
+    blind: tuple = (0.45, 0.70)      # m ahead of the robot centre, Go2 / A2
     body_r: tuple = (0.18, 0.24)     # m, Go2 / A2 radius that hides the ball
 
 
 VISION = Vision()
 
 
-def ball_visible(own, yaw, ball, opp, opp_r):
+def ball_visible(own, yaw, ball, opp, opp_r, blind=0.0, rng=None):
     """Vectorised: can a robot at own (..., 2) facing yaw see the ball past the opponent at opp
-    with radius opp_r? Returns (visible, distance)."""
+    with radius opp_r, given its blind zone ahead of the feet? With rng, detections are also
+    missed at the camera detector's rate. Returns (visible, distance)."""
     rel = ball - own
     d = np.linalg.norm(rel, axis=-1) + 1e-9
     ang = np.arctan2(rel[..., 1], rel[..., 0]) - yaw
     ang = (ang + np.pi) % (2 * np.pi) - np.pi
-    in_view = (np.abs(ang) < VISION.cam_fov / 2) & (d < VISION.cam_range)
+    ahead = d * np.cos(ang)
+    in_view = (np.abs(ang) < VISION.cam_fov / 2) & (d < VISION.cam_range) & (ahead > blind)
+    if rng is not None:
+        in_view &= rng.random(np.shape(d)) < VISION.detect_rate
     ro = opp - own
     t = np.sum(ro * rel, -1) / d                    # opponent's distance along the sight line
     perp = np.abs(ro[..., 0] * rel[..., 1] - ro[..., 1] * rel[..., 0]) / d
@@ -252,7 +279,7 @@ class BallTracker:
         trackers [:, side] (for (n, 2) trackers), else all."""
         sl = (slice(None),) if side is None else (slice(None), side)
         g = self.rng.normal
-        sd = (VISION.ball_noise + VISION.ball_noise_per_m * dist)[..., None]
+        sd = (VISION.ball_noise + VISION.ball_noise_d2 * dist ** 2)[..., None]
         meas = ball + g(0, 1, ball.shape) * sd
         mvel = bvel + g(0, 1, bvel.shape) * (NOISE.ball_vel + sd)
         pos, vel = self.pos[sl], self.vel[sl]
@@ -263,6 +290,22 @@ class BallTracker:
         self.vel[sl] = np.where(visible[..., None], mvel, rolled)
         self.since[sl] = np.where(visible, 0.0, self.since[sl] + dt)
         self.seen[sl] = visible
+
+    def predict(self, dt, decel, side):
+        """No new camera frame: roll the estimate on."""
+        sl = (slice(None), side)
+        vel = self.vel[sl]
+        sp = np.linalg.norm(vel, axis=-1, keepdims=True) + 1e-9
+        self.pos[sl] = self.pos[sl] + vel * dt
+        self.vel[sl] = vel * np.clip(sp - decel * dt, 0, None) / sp
+        self.since[sl] = self.since[sl] + dt
+
+    def detection(self, side, seen, pos=None, vel=None):
+        """A camera frame result for one robot (from vision.CameraDetector)."""
+        sl = (slice(None), side)
+        self.seen[sl] = seen
+        if seen:
+            self.pos[sl], self.vel[sl], self.since[sl] = pos, vel, 0.0
 
     def features(self):
         """(seen now, time since seen / 3 s capped at 1), appended to the player observation."""
@@ -330,7 +373,7 @@ def random_conditions(rng):
         air_temp=float(rng.uniform(0, 35)),
         pressure=float(rng.uniform(0.92, 1.03) * P_SEA),
         wind=tuple(rng.normal(0, 1.5, 2).tolist()),
-        surface=str(rng.choice(list(SURFACES))),
+        surface=str(rng.choice(list(SURFACE_ODDS), p=list(SURFACE_ODDS.values()))),
         soc={"go2": float(rng.uniform(0.2, 1.0)), "a2": float(rng.uniform(0.2, 1.0))},
         wet=bool(rng.random() < 0.25),
         ball_inflation=float(rng.uniform(0.6e5, 1.1e5)),
@@ -411,13 +454,14 @@ A2_SINK = 0.0017   # m, standing A2 foot sink with MuJoCo's default contact (mea
 
 
 def add_ground(spec, cond, half=(5.0, 3.5), res=0.05, name="floor"):
-    """Ground: a height field with smooth random bumps (std from the surface) over the given
-    area, inside a flat plane. Returns the highest bump."""
-    amp = SURFACES[cond.surface].bumps
+    """Ground: a height field over the given area, inside a flat plane, with the surface's
+    smooth random bumps, drainage crown (high along y = 0) and divots. Returns the highest point."""
+    sf = SURFACES[cond.surface]
+    amp = sf.bumps
     mu = cond.foot_friction
     plane = dict(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 0.05], friction=[mu, 0.01, 0.005],
                  condim=3)
-    if amp <= 0:
+    if amp <= 0 and sf.crown <= 0 and sf.divots <= 0:
         spec.worldbody.add_geom(name=name, **plane)
         return 0.0
     rng = np.random.default_rng(cond.seed)
@@ -433,6 +477,14 @@ def add_ground(spec, cond, half=(5.0, 3.5), res=0.05, name="floor"):
     fx = np.clip(np.minimum(np.arange(nx), nx - 1 - np.arange(nx)) / (3 * k), 0, 1)
     fy = np.clip(np.minimum(np.arange(ny), ny - 1 - np.arange(ny)) / (3 * k), 0, 1)
     z *= np.outer(fy, fx)                       # meet the flat plane at the edges
+    xs = np.linspace(-half[0], half[0], nx)
+    ys = np.linspace(-half[1], half[1], ny)
+    z -= sf.crown * np.abs(ys)[:, None]         # drainage fall to the sides
+    nd = rng.poisson(sf.divots * 4 * half[0] * half[1])
+    for cx, cy, r, dep in zip(rng.uniform(-half[0], half[0], nd), rng.uniform(-half[1], half[1], nd),
+                              rng.uniform(0.03, 0.05, nd), rng.uniform(0.01, 0.03, nd)):
+        d2 = (xs[None, :] - cx) ** 2 + (ys[:, None] - cy) ** 2
+        z -= dep * np.exp(-d2 / (2 * (r / 1.5) ** 2))
     zmin, zmax = float(z.min()), float(z.max())
     top = max(zmax - zmin, 1e-4)
     hf = spec.add_hfield(name=f"{name}_bumps", size=[half[0], half[1], top, 0.05],

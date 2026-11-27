@@ -174,7 +174,8 @@ class Soccer2D:
         for s in (0, 1):
             o = 1 - s
             vis, dist = ball_visible(self.seen_pos[:, s], self.seen_yaw[:, s], self.seen_ball,
-                                     self.seen_pos[:, o], np.array(VISION.body_r)[self.kind[:, o]])
+                                     self.seen_pos[:, o], np.array(VISION.body_r)[self.kind[:, o]],
+                                     np.array(VISION.blind)[self.kind[:, s]], self.rng)
             self.track.update(vis, dist, self.seen_ball, self.seen_bvel, self.dt, self.ball_dec, side=s)
 
     # ---- dynamics -------------------------------------------------------
@@ -272,9 +273,15 @@ class Soccer2D:
         return rew, done, info
 
 
-def scripted_actions(env: Soccer2D, side, mode):
-    """Vectorised version of the hand-written Player, returning normalised actions.
-    `mode` is a bool array (dribbling or not) kept by the caller."""
+# the hand-written player's top speed in the match: 0.9 x the walker's command range
+SCRIPTED_FWD = np.array([1.5, 1.8]) * 0.9
+AVOID_RADIUS, AVOID_GAIN = 1.0, 3.5
+
+
+def scripted_actions(env: Soccer2D, side, mode, opp_dribbling=None):
+    """Vectorised version of the hand-written Player (player.py), returning normalised actions.
+    `mode` is a bool array (dribbling or not) kept by the caller; `opp_dribbling` says whether
+    the other robot is dribbling (it then has right of way)."""
     n = env.n
     sgn = 1.0 if side == 0 else -1.0
     p = env.pos[:, side] * sgn
@@ -301,7 +308,7 @@ def scripted_actions(env: Soccer2D, side, mode):
     aligned = (along < -0.05) & (np.abs(sidev) < 0.18) & (np.abs(head_err) < 0.45)
     lose = (along > 0.0) | (np.abs(sidev) > 0.35) | (along < -(stand + 0.6))
     mode[:] = np.where(mode, ~lose, aligned & (along > -(stand + 0.35)))
-    maxv = MAX_FWD[kind] * 0.9
+    maxv = SCRIPTED_FWD[kind]
     behind = b - u * (stand + 0.15)[:, None]
     around = (along > -stand * 0.6) & (np.abs(sidev) < stand + 0.25)
     s = np.where(sidev >= 0, 1.0, -1.0)
@@ -314,6 +321,16 @@ def scripted_actions(env: Soccer2D, side, mode):
     face = np.where(mode[:, None], u, np.where((dist > 0.9)[:, None], to_t, to_b))
     speed = np.where(mode, maxv, np.clip(1.4 * dist, 0, maxv))
     vw = to_t / dist[:, None] * np.minimum(speed, 3 * dist)[:, None]
+    # keep a safe distance from the other robot, unless dribbling with right of way
+    opp = env.pos[:, 1 - side] * sgn
+    away = p - opp
+    gap = np.linalg.norm(away, axis=-1) + 1e-9
+    ua = away / gap[:, None]
+    has_way = mode & ~(np.zeros(n, bool) if opp_dribbling is None else opp_dribbling)
+    near = (gap < AVOID_RADIUS) & ~has_way
+    towards = np.minimum(0.0, np.sum(vw * ua, -1))
+    vw = np.where(near[:, None], vw - towards[:, None] * ua
+                  + ua * (AVOID_GAIN * (AVOID_RADIUS - gap))[:, None], vw)
     herr = np.arctan2(face[:, 1], face[:, 0]) - yaw
     herr = (herr + np.pi) % (2 * np.pi) - np.pi
     vw *= np.clip(1.2 - np.abs(herr) / 1.5, 0.3, 1.0)[:, None]

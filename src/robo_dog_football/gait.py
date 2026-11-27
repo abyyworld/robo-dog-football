@@ -121,7 +121,8 @@ class TrotController:
     def fallen(self):
         q = self.d.qpos[self.free_qpos + 3:self.free_qpos + 7]
         r, p, _ = quat_to_rpy(q)
-        return abs(r) > 0.8 or abs(p) > 0.8
+        # tilted over 60 degrees (as in training): the body's up axis has z below 0.5
+        return np.cos(r) * np.cos(p) < 0.5
 
     def reset(self, x, y, yaw):
         c = self.cfg

@@ -55,7 +55,8 @@ On the real Go2 and A2, Unitree's built-in walking controller already takes `(vx
 robot positions come from a camera or motion capture.
 
 `match.py` runs the game: kickoff, goal detection, score, a 2 s celebration, then a new kickoff.
-A simple referee stands a fallen robot back up and re-drops a ball that is stuck or out of play.
+A simple referee stands a fallen robot back up and re-drops the ball at the centre when it
+goes out of play or stays within 30 cm of one spot for 10 s (stuck against the boards).
 
 Pitch: 8 m x 5.2 m with side boards, 1.6 m wide goals, a 22 cm ball.
 
@@ -77,12 +78,14 @@ prints each model next to its target.
 | Air | Density from temperature and pressure (gas law), viscosity from temperature, optional wind. Drag on the ball and the robots | Ball drag coefficient 0.5 below the drag crisis (Hong and Asai 2014); at 5 m/s drag slows the ball about 0.65 m/s^2 |
 | Ball | Size 5, 0.43 kg, hollow shell, spin lift (Magnus). Bounce follows inflation pressure, which follows the air temperature, and the cover loses bounce in the cold | IFAB Laws of the Game; FIFA ball test (2 m drop: 135 to 155 cm at 20 C, at least 125 cm at 5 C) |
 | Pitch surface | `turf`, `grass` or `indoor`: foot grip, ball rolling slowdown and ball bounce | FIFA turf: ball roll 4 to 10 m from a 1 m ramp (about 0.8 m/s^2), rebound 0.6 to 1.0 m from 2 m. Foot grip EST (Go2 foot on tile measured 1.14) |
-| Uneven, soft ground | Height field with smooth random bumps about 0.5 m across: 3 mm std on turf, 6 mm on grass, flat indoors (EST; 12 mm made grass lumpier than a playable pitch). The A2's stiff feet get the surface's give (4 to 6 mm, EST); the Go2 model's feet are already soft (13 mm) | FIFA turf vertical deformation about 4 to 11 mm under the Artificial Athlete |
+| Uneven, soft ground | Height field with smooth random bumps about 0.5 m across: 3 mm std on turf, 6 mm on grass, flat indoors (EST; 12 mm made grass lumpier than a playable pitch). Outdoor pitches fall from the centre line to the touchlines for drainage (0.5 % turf, 0.8 % grass, EST from the usual 1:200 to 1:100), so a slow ball drifts to the side. Grass has divots (6 to 10 cm across, 1 to 3 cm deep, EST). The A2's stiff feet get the surface's give (4 to 6 mm, EST); the Go2 model's feet are already soft (13 mm) | FIFA turf vertical deformation about 4 to 11 mm under the Artificial Athlete |
+| Mud | `--surface mud`: a worn, wet grass pitch: foot grip 0.45, the ball slows at 2 m/s^2 and barely bounces, feet sink 15 mm, many divots (all EST) | |
 | Rain | `--wet`: foot grip x0.8, the ball skids further (rolling slowdown x0.75), bounces less and soaks up 5 % water (EST) | rubber on concrete 0.6 to 0.85 dry, 0.45 to 0.75 wet |
 | Ball pressure | `--ball-pressure` 0.6 to 1.1 bar (the legal range): softer ball, less bounce | IFAB Laws of the Game |
 | Sensors | IMU and joint encoder noise, as used for Go2 sim-to-real (legged_gym, Isaac Lab, mjlab), plus a fixed per-robot encoder calibration offset and gyro bias | joint angle 0.01 rad, joint speed 1.5 rad/s, gyro 0.2 rad/s, gravity 0.05; encoder offset up to 0.015 rad (mjlab); gyro bias 0.02 rad/s (EST) |
-| Vision | The ball is only seen by the front camera: 120 degree view, up to 8 m (EST), hidden when the other robot is in the way, position error growing with distance (2 cm + 1.5 cm per m, EST). The opponent is seen all round by lidar. When the ball is out of sight each robot keeps a guess (last sighting, rolling on and slowing down) and knows how long ago it saw it; the hand-written player turns to look for it after 1 s | Go2 front camera 120 degrees, 1280x720, and L1 lidar 360 x 90 degrees, 0.05 to 30 m ([unitree.com/go2](https://www.unitree.com/go2/), [RoboStore](https://robostore.com/blogs/news/go2-edu-robot-advanced-sensors-4d-lidar-and-ai-computing-power-for-true-autonomy)); the A2 has front and rear lidars |
-| Falls | A fallen robot stays out of play for 3 s while it gets up (Unitree recovery stand, EST) | |
+| Vision | Each robot has a front camera on its head (120 degree view, tilted 10 degrees down). In matches it renders real images 15 times a second; a detector finds the ball in them (MuJoCo's segmentation image stands in for a trained detector such as YOLO, missing balls under about 12 px wide), and the ball's position comes from casting a ray from the camera onto the ground, with a 0.5 degree camera tilt error from the IMU (EST). The opponent is seen all round by lidar. When the ball is out of sight each robot keeps a guess (last sighting, rolling on and slowing down) and knows how long ago it saw it; the hand-written player turns on the spot to look for it after 1 s, the RL player after 2 s. Training uses a fast model fitted to the camera detector (`scripts/calibrate_vision.py`): per-axis error 0.5 cm + 1.9 cm x distance^2, 97 % detection in view, and a blind zone in front of the feet (0.45 m Go2, 0.7 m A2) where the ball is under the camera | Go2 front camera 120 degrees, 1280x720, and L1 lidar 360 x 90 degrees, 0.05 to 30 m ([unitree.com/go2](https://www.unitree.com/go2/), [RoboStore](https://robostore.com/blogs/news/go2-edu-robot-advanced-sensors-4d-lidar-and-ai-computing-power-for-true-autonomy)); the A2 has front and rear lidars |
+| Falls | A robot tilted over 60 degrees has fallen; it stays out of play for 3 s while it gets up (Unitree recovery stand, EST) | |
+| Gearbox backlash | The encoders sit on the motors, before the gearbox, so the joint angle they report is off by half the backlash in the direction of the load (0.2 degree backlash, EST) | |
 | Delays | 4 to 32 ms from policy to motors; the players see the ball and the opponent through a camera 0.1 s late, with 5 cm ball and 8 cm robot position noise, and know their own position to 3 cm | walk-these-ways and DribbleBot use 30 ms action lag; DribbleBot camera 20 to 60 ms; quadruped goalkeeper 80 to 100 ms and 5 cm ball noise |
 | Mass | A2 base +1.93 kg so the robot weighs the official 42 kg with batteries | unitree.com/a2 |
 
@@ -92,6 +95,9 @@ Set the conditions for a match:
 uv run robo-dog-football --home-player rl --temp 5 --surface grass --wind 3 0 --battery 0.3 0.9
 uv run robo-dog-football --pressure 850 --out ""      # high altitude (about 1500 m): thinner air
 uv run robo-dog-football --surface grass --wet --ball-pressure 0.6 --out ""   # rain, soft ball
+uv run robo-dog-football --surface mud --out ""                                # worn muddy pitch
+uv run robo-dog-football --vision model --out ""      # fast vision model instead of rendered cameras
+uv run python scripts/calibrate_vision.py             # camera detector accuracy, fit for the fast model
 uv run robo-dog-football --ideal --out ""             # no noise, delays or camera limits
 uv run python scripts/long_match.py --minutes 10 --temp 30                    # battery and heat over a long game
 ```
@@ -101,11 +107,39 @@ bumps, rain, battery charge, motor strength and constant, PD gains, joint fricti
 and centre of mass, warm or cold motors, sensor offsets and a control delay; every training
 match gets its own weather, surface, rain, wind, ball pressure and batteries.
 
-Still not modelled: a rendered camera image with a real ball detector (the camera is a
-view cone with occlusion, delay and noise), slopes and holes, mud, iron losses in the motor
-core, and gearbox backlash. The robots run their own computers, so there is no radio delay
-between them. Unitree publishes no A2 motor or thermal data, so those A2 numbers are
-estimates.
+What the camera showed: a single camera judges distance badly at range. With the Go2's
+camera about 0.25 m above the ball's centre, a 0.5 degree tilt error moves a ball 4 m away by
+50 to 70 cm, so far balls are
+placed far less accurately than near ones (median error 4 cm under 2 m, 18 cm at 3 to 4 m,
+about 60 cm at 4 to 6 m). And a ball being dribbled is mostly under the camera, so the
+players must track it from memory.
+
+What cannot be done in simulation: Unitree publishes no A2 motor, battery-resistance or
+heat data, so those numbers are estimates until they are measured on our robots. The tools
+for that are ready (see "Measuring our robots" below).
+
+## Measuring our robots
+
+`tools/real_robot/log_lowstate.py` records a real Go2 or A2 while you walk it with its
+remote: battery voltage and current, and every motor's angle, speed, torque and
+temperature. It only listens to the robot's state stream and sends no commands.
+`tools/real_robot/fit_from_log.py` then fits the sim to the log: idle power, motor winding
+resistance, how much braking power goes back to the battery, motor heating (resistance to
+air and heat capacity), and battery internal resistance, printed next to the values the sim
+uses now.
+
+```bash
+pip install unitree_sdk2py                       # on a computer wired to the robot
+python tools/real_robot/log_lowstate.py --iface eth0 --out a2_walk.csv --air-temp 21
+uv run python tools/real_robot/fit_from_log.py a2_walk.csv --robot a2
+```
+
+Walk the robot for 15 to 30 minutes from cold motors, so they warm up enough to fit. The
+fitting was checked on a 15-minute log made by the sim itself: it recovered the winding
+resistance within 8 %, idle power and battery resistance exactly, and the motor heating time
+constant (about 18 min) with each part within about 25 %. The logger has not been run on
+hardware yet; it follows the Go2's message format in Unitree's SDK, and the A2 may need a
+different import.
 
 A 10-minute match at 30 C (`scripts/long_match.py`): the Go2 used 35 Wh (15 % of its
 236.8 Wh battery, about 210 W average, so about 68 min of play per charge, inside Unitree's
@@ -264,6 +298,7 @@ uv run python scripts/walk_batch_check.py --robot go2                    # walki
 ```
 src/robo_dog_football/
   realism.py     motors, battery, heat, air, pitch surfaces, ball, sensor noise and delays
+  vision.py      head cameras and the camera-based ball detector
   scene.py       pitch, goals, ball, cameras; attaches both robots
   gait.py        hand-written trot walking controller (velocity command -> torques)
   rl_walker.py   learned walking controller (same interface)
@@ -273,6 +308,7 @@ src/robo_dog_football/
   match.py       game loop, scoring, video recording, CLI
 policies/        trained walking policies (numpy weights) and training logs
 scripts/         training, evaluation and test scripts
+tools/real_robot logging a real robot and fitting the sim to it
 assets/go2  Unitree Go2 from MuJoCo Menagerie (BSD-3-Clause)
 assets/a2   Unitree A2 from unitreerobotics/unitree_mujoco (BSD-3-Clause)
 ```
