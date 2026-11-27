@@ -10,3 +10,4 @@ policies/*.pt
 policies/*.out
 policies/player_train.out
 policies/player_ft_train.out
+policies/eval_runs/

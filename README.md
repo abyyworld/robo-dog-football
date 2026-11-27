@@ -313,6 +313,7 @@ small. The previous player is kept as `player_vis.npz`.
 
 ```bash
 uv run python scripts/eval_camera_matches.py --matches 60 --workers 10          # full match loop, rendered cameras
+# each match is saved as it ends (policies/eval_runs/); rerun the same command to resume
 uv run python scripts/eval_camera_matches.py --vision model --matches 100       # same with the fast vision model
 uv run python scripts/eval_camera_matches.py --policy scripted --matches 40     # hand-written vs hand-written
 uv run --group rl python scripts/finetune_player.py --init player_ft_cam --tag _final --iters 100
