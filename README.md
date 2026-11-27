@@ -304,7 +304,8 @@ fallen past 60 degrees of tilt in both. Then 100 iterations of full-physics fine
 |---|---|
 | Previous player, before the fixes (60 matches, rendered cameras) | 15 - 29 |
 | Previous player, after the fixes (40 matches) | 9 - 10 |
-| New player (`player.npz`, 100 matches) | 25 - 17 (60 %) |
+| New player (`player.npz`, 100 matches, fast vision model) | 25 - 17 (60 %) |
+| New player (`player.npz`, 60 matches, rendered cameras) | 24 - 5 (83 %): 20 - 3 as the A2, 4 - 2 as the Go2 |
 | Hand-written against itself (40 matches) | 13 goals in all |
 
 Goals are rare in the full match (about one every two to three minutes), so these samples are
