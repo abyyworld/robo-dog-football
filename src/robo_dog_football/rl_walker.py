@@ -125,6 +125,8 @@ class RLWalker(TrotController):
         self.gphase = (self.gphase + dt / self.period) % 1.0
         ref = reference_q(self.cfg.kind, self.cmd[None], np.array([self.gphase]))[0]
         self.target_q = ref + self.wcfg.action_scale * self.action
+        if getattr(self, "limp", False):       # lying after a fall: hold the joints where they are
+            self.target_q = self.d.qpos[self.qa].copy()
         if getattr(self, "pd_mode", False):    # the motor driver runs the PD loop
             self.d.ctrl[self.acts] = self.target_q
             return

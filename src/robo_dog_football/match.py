@@ -13,7 +13,7 @@ import numpy as np
 from . import realism, scene
 from .gait import TrotController
 from .player import Player
-from .realism import (LOOK_AFTER, LOOK_YAW_RATE, NOISE, RECOVERY_TIME, STUCK_RADIUS, STUCK_TIME, VISION,
+from .realism import (CMD_DROP, LOOK_AFTER, LOOK_YAW_RATE, NOISE, RECOVERY_TIME, STUCK_RADIUS, STUCK_TIME, VISION,
                       BallTracker, Conditions, ball_visible)
 
 NOSE = {"go2": 0.33, "a2": 0.42}
@@ -23,7 +23,7 @@ NAMES = {"go2": "GO2", "a2": "A2"}
 class Match:
     def __init__(self, home="go2", away="a2", seed=0, walker="scripted", players=("scripted", "scripted"),
                  cond: Conditions | None = None, realistic=True, vision="camera", decide_hz=None,
-                 physics="fine", localise=True):
+                 physics="fine", localise=True, detector=None):
         self.cond = cond or Conditions()
         # how often the hand-written player decides (None: every control step, 50 Hz)
         self.decide_dt = 1.0 / decide_hz if decide_hz else 0.0
@@ -62,7 +62,10 @@ class Match:
         self.camera = None
         if self.vision == "camera":
             from .vision import CameraDetector
-            self.camera = CameraDetector(self.m, self.d, ("home/", "away/"), self.rng)
+            from .ball_detector import WEIGHTS
+            # the learned detector on camera images if it has been trained, else segmentation
+            detector = detector or ("cnn" if WEIGHTS.exists() else "seg")
+            self.camera = CameraDetector(self.m, self.d, ("home/", "away/"), self.rng, detector)
         self.down = [0.0, 0.0]                        # seconds left of a fall recovery
         speeds = [getattr(r, "wcfg", None) and r.wcfg.cmd_range[0][1] * 0.9 or r.cfg.max_v[0]
                   for r in self.robots]
@@ -223,6 +226,8 @@ class Match:
             if self.realistic and not hasattr(player, "act_match") and self.track.since[0, i] > LOOK_AFTER["scripted"]:
                 robot.set_command(0, 0, LOOK_YAW_RATE)  # hand-written player lost the ball: look around
                 continue
+            if self.realistic and self.rng.random() < CMD_DROP:
+                continue                               # command lost on the way: walker keeps the last
             if hasattr(player, "act_match"):
                 robot.set_command(*player.act_match(self, dt))
                 continue
@@ -263,12 +268,21 @@ class Match:
                 # referee: stand up a fallen robot, re-drop a ball stuck in a corner
                 for i, robot in enumerate(self.robots):
                     self.down[i] = max(self.down[i] - dt, 0.0)
-                    if robot.fallen():
-                        self.falls += 1
-                        x, y, yaw = robot.pose()
+                    lying = getattr(robot, "limp", False)
+                    if lying and self.down[i] <= 0:
+                        x, y, yaw = robot.pose()        # recovery stand done: up again
+                        robot.limp = False
                         robot.reset(x, y, yaw)
+                    elif not lying and robot.fallen():
+                        self.falls += 1
                         if self.realistic:
+                            # it lies where it fell (in the way of the ball and the other
+                            # robot) while it runs its recovery stand
                             self.down[i] = RECOVERY_TIME
+                            robot.limp = True
+                        else:
+                            x, y, yaw = robot.pose()
+                            robot.reset(x, y, yaw)
                 if k % steps_per_ctrl == 0:
                     b = self.ball()[0][:2]
                     if np.linalg.norm(b - last_ball) > STUCK_RADIUS:

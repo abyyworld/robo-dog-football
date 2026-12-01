@@ -40,6 +40,9 @@ ODO_SCALE = 0.05          # leg odometry distance error, up to +-5 % per robot
 ODO_NOISE = 0.08          # extra noise, fraction of the distance moved (foot slip)
 ODO_YAW_BIAS = 0.004      # rad/s gyro yaw drift left after calibration (about 14 deg per minute)
 ODO_YAW_NOISE = 0.05      # fraction of the turn
+LIDAR_KEEP = 0.35         # the L1 scans in a sparse, uneven (non-repetitive) pattern: only about a
+                          # third of the directions get a return in the 25 cm slice each scan (EST)
+NET_PASS = 0.6            # goal nets are mostly holes: chance a beam goes through (EST)
 GOAL_BEARING_NOISE = 0.05  # rad, bearing of a goal net seen by the camera
 
 # particle filter
@@ -347,6 +350,8 @@ class Localizer:
             own.append(np.array([model.body(model.geom_bodyid[g]).name.startswith(p)
                                  for g in range(model.ngeom)]))
         self.own_geom = own
+        self.net_geom = np.array([model.geom_bodyid[g] == 0 and abs(model.geom_rgba[g, 3] - 0.35) < 0.01
+                                  for g in range(model.ngeom)])
         ang = np.linspace(-np.pi, np.pi, LIDAR_RAYS, endpoint=False)
         self.ang = ang
         # per-robot odometry errors (fixed for the match)
@@ -399,7 +404,9 @@ class Localizer:
             # rays that hit the robot itself: carry on from just past that point (a real
             # robot masks its own body out of the 3D scan)
             gid1 = np.zeros(1, np.int32)
-            for i in np.nonzero((gid >= 0) & self.own_geom[r][np.maximum(gid, 0)])[0]:
+            g0 = np.maximum(gid, 0)
+            through = (gid >= 0) & (self.own_geom[r][g0] | (self.net_geom[g0] & (self.rng.random(LIDAR_RAYS) < NET_PASS)))
+            for i in np.nonzero(through)[0]:
                 start = dist[i]
                 for _ in range(4):
                     pnt = origin + dirs[i] * (start + 0.005)
@@ -408,12 +415,12 @@ class Localizer:
                         dist[i], gid[i] = -1, -1
                         break
                     start += 0.005 + dd
-                    if not self.own_geom[r][gid1[0]]:
+                    if not (self.own_geom[r][gid1[0]] or (self.net_geom[gid1[0]] and self.rng.random() < NET_PASS)):
                         dist[i], gid[i] = start, gid1[0]
                         break
                 else:
                     dist[i], gid[i] = -1, -1
-            ok = (gid >= 0) & (dist > 0.05) & (dist < LIDAR_RANGE)
+            ok = (gid >= 0) & (dist > 0.05) & (dist < LIDAR_RANGE) & (self.rng.random(LIDAR_RAYS) < LIDAR_KEEP)
             hit = origin + dirs * dist[:, None]
             ok &= hit[:, 2] > 0.06                 # ground returns (bumps, crown) are filtered out
             dd = dist[ok] + self.rng.normal(0, LIDAR_NOISE, ok.sum())

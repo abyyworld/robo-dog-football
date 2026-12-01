@@ -227,6 +227,11 @@ BACKLASH = 0.0035       # rad
 
 # A fallen robot runs Unitree's recovery stand before it can play again (EST, about 3 s).
 RECOVERY_TIME = 3.0
+# onboard computer and network (EST): camera-to-detection time varies frame to frame, some
+# frames are dropped, and some velocity commands to the walking controller are lost
+PERCEPTION_DELAY_RANGE = (0.06, 0.14)   # s
+FRAME_DROP = 0.03
+CMD_DROP = 0.01
 # a robot that has not seen the ball for this long stops and turns on the spot to find it
 LOOK_AFTER = {"scripted": 1.0, "rl": 2.0}
 LOOK_YAW_RATE = 1.2        # rad/s

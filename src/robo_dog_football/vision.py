@@ -21,7 +21,7 @@ import collections
 import mujoco
 import numpy as np
 
-from .realism import NOISE, VISION
+from .realism import FRAME_DROP, NOISE, PERCEPTION_DELAY_RANGE, VISION
 from .scene import BALL_RADIUS
 
 FPS = 15.0                 # detections per second (EST; the Go2 camera runs at 30 fps)
@@ -37,9 +37,17 @@ def fovy(hfov=VISION.cam_fov, aspect=WIDTH / HEIGHT):
 
 
 class CameraDetector:
-    def __init__(self, model, data, prefixes, rng):
+    def __init__(self, model, data, prefixes, rng, detector="seg"):
         self.m, self.d = model, data
         self.rng = rng
+        # "cnn": the learned detector on degraded RGB images (ball_detector.py);
+        # "seg": MuJoCo's segmentation image (a perfect detector, for comparison)
+        self.cnn = None
+        if detector == "cnn":
+            from .ball_detector import Detector, set_lighting
+            set_lighting(model, rng)
+            self.cnn = Detector()
+            self.rgb_renderer = mujoco.Renderer(model, HEIGHT, WIDTH)
         self.renderer = mujoco.Renderer(model, HEIGHT, WIDTH)
         self.renderer.enable_segmentation_rendering()
         self.cams = [model.camera(f"{p}front_cam").id for p in prefixes]
@@ -63,6 +71,8 @@ class CameraDetector:
     def _detect(self, r, true_ball):
         m, d = self.m, self.d
         self.renderer.update_scene(d, camera=self.cams[r])
+        if self.cnn is not None:
+            return self._detect_cnn(r, true_ball)
         seg = self.renderer.render()
         is_geom = seg[..., 1] == mujoco.mjtObj.mjOBJ_GEOM
         if self.on_goal is not None:
@@ -99,6 +109,38 @@ class CameraDetector:
                            float(np.linalg.norm(p - true_ball[:2]))))
         return p
 
+    def _detect_cnn(self, r, true_ball):
+        from .ball_detector import degrade
+        m, d = self.m, self.d
+        cam = self.cams[r]
+        self.rgb_renderer.update_scene(d, camera=cam)
+        vel = np.zeros(6)
+        mujoco.mj_objectVelocity(m, d, mujoco.mjtObj.mjOBJ_CAMERA, cam, vel, 1)
+        rgb = degrade(self.rgb_renderer.render(), self.rng, vel[1] * 0.01 * self.f)
+        if self.on_goal is not None:
+            # goal nets found by colour (the robots' jerseys can fool it, as on a real robot)
+            x = rgb.astype(np.int16)
+            R, G, B = x[..., 0], x[..., 1], x[..., 2]
+            for sign, nm in ((-1, (B > R + 40) & (B > G + 20)), (1, (R > G + 60) & (R > B + 60))):
+                if nm.sum() > 400:
+                    u = np.nonzero(nm)[1].mean()
+                    self.on_goal(r, sign, float(-np.arctan((u - WIDTH / 2) / self.f)))
+        det = self.cnn(rgb)
+        if det is None:
+            return None
+        u, v, _ = det
+        ray = np.array([(u - WIDTH / 2) / self.f, -(v - HEIGHT / 2) / self.f, -1.0])
+        rot = d.cam_xmat[cam].reshape(3, 3)
+        ex, ey = self.rng.normal(0, TILT_ERR, 2)
+        w = rot @ np.array([[1, 0, ey], [0, 1, -ex], [-ey, ex, 1]]) @ ray
+        o = d.cam_xpos[cam]
+        if w[2] >= -1e-6:
+            return None
+        p = (o + (BALL_RADIUS - o[2]) / w[2] * w)[:2]
+        self.stats.append((r, float(np.linalg.norm(true_ball[:2] - o[:2])),
+                           float(np.linalg.norm(p - true_ball[:2]))))
+        return p
+
     def step(self, time, dt, true_ball):
         """Call every control step. Returns per robot: (seen, xy, vel) for detections that
         arrive now, or None."""
@@ -106,8 +148,12 @@ class CameraDetector:
         if self.timer <= 0:
             self.timer += 1.0 / FPS
             for r in range(2):
-                self.queue.append((time + NOISE.perception_delay, r, time, self._detect(r, true_ball)))
+                if self.rng.random() < FRAME_DROP:
+                    continue                   # frame lost on the robot's computer
+                delay = self.rng.uniform(*PERCEPTION_DELAY_RANGE)
+                self.queue.append((time + delay, r, time, self._detect(r, true_ball)))
         out = [None, None]
+        self.queue = collections.deque(sorted(self.queue, key=lambda q: q[0]))
         while self.queue and self.queue[0][0] <= time:
             _, r, t_cap, p = self.queue.popleft()
             if p is None:

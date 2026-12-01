@@ -433,6 +433,7 @@ class MatchEnv:
                                          self.seen_pos[:, o], body_r[self.kind[:, o]],
                                          np.array(VISION.blind)[self.kind[:, s]], self.rng)
                 dec = np.array([c.rolling_decel for c in self.conds])[np.arange(n) % len(self.conds)]
+                vis = vis & (self.rng.random(n) > 0.03)       # frames dropped on the robot's computer
                 bb, bbv = self._belief(s, self.seen_ball, self.seen_bvel)
                 self.track.update(vis, dist, bb, bbv, self.player_dt, dec, side=s)
         # referee: a ball that stays in one small area too long is dropped again at the centre
