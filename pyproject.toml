@@ -28,4 +28,5 @@ cloud = [
 ]
 rl = [
     "torch>=2.15.0",
+    "torchvision",
 ]

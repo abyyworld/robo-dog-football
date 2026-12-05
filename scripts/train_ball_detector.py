@@ -3,7 +3,8 @@
 Loads one chunk at a time (memory), trains on 256x256 crops (most of them around the ball),
 uses the last two chunks to check it on full frames: how often it finds the ball by how big
 the ball looks, how far off it is, and how often it reports a ball that is not there.
-Saves policies/ball_detector.pt after every pass.
+Saves policies/ball_detector_mnv3.pt (default, pretrained MobileNetV3 layers fine-tuned) or
+policies/ball_detector.pt (--arch scratch) after every pass.
 
     uv run --group rl python scripts/train_ball_detector.py --passes 6
 """
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from robo_dog_football.ball_detector import STRIDE, WEIGHTS, _net, to_tensor
+from robo_dog_football.ball_detector import PRETRAINED_WEIGHTS, STRIDE, WEIGHTS, _net, to_tensor
 
 ROOT = Path(__file__).resolve().parent.parent
 CROP = 256
@@ -115,16 +116,21 @@ def main():
     ap.add_argument("--steps", type=int, default=120, help="batches per chunk per pass")
     ap.add_argument("--batch", type=int, default=24)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--arch", default="mnv3", choices=["mnv3", "scratch"],
+                    help="mnv3: fine-tune ImageNet-pretrained MobileNetV3-small layers; scratch: BallNet")
+    ap.add_argument("--lr", type=float, default=None)
     a = ap.parse_args()
+    out = PRETRAINED_WEIGHTS if a.arch == "mnv3" else WEIGHTS
+    lr = a.lr or (1e-3 if a.arch == "mnv3" else 2e-3)
     files = sorted((ROOT / "data" / "ball").glob("chunk_*.npz"), key=lambda p: int(p.stem.split("_")[1]))
     train, val = files[:-2], files[-2:]
     dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    net = _net().to(dev)
-    if a.resume and WEIGHTS.exists():
-        net.load_state_dict(torch.load(WEIGHTS, map_location=dev))
-    opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=1e-4)
+    net = _net(a.arch, pretrained=not a.resume).to(dev)
+    if a.resume and out.exists():
+        net.load_state_dict(torch.load(out, map_location=dev))
+    opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=1e-4)
     total = a.passes * len(train) * a.steps
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=total)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=total)
     rng = np.random.default_rng(0)
     t0 = time.time()
     print(f"{len(train)} training chunks, {len(val)} check chunks, device {dev}", flush=True)
@@ -143,7 +149,7 @@ def main():
                 opt.step()
                 sched.step()
             del imgs, labels, z
-        torch.save(net.state_dict(), WEIGHTS)
+        torch.save(net.state_dict(), out)
         print(f"pass {p + 1}/{a.passes}  loss {loss.item():.3f}  {time.time() - t0:.0f} s", flush=True)
         evaluate(net, dev, val)
 

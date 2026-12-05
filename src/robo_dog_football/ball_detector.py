@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 WEIGHTS = Path(__file__).resolve().parent.parent.parent / "policies" / "ball_detector.pt"
+PRETRAINED_WEIGHTS = WEIGHTS.with_name("ball_detector_mnv3.pt")
 STRIDE = 4
 THRESHOLD = 0.65
 
@@ -50,8 +51,40 @@ def degrade(rgb, rng, blur_px=0.0):
     return np.asarray(Image.open(io.BytesIO(buf.getvalue())).convert("RGB"))
 
 
-def _net():
+def _net(arch="scratch", pretrained=False):
+    """arch "scratch": BallNet trained from nothing. arch "mnv3": the first layers of
+    MobileNetV3-small (ImageNet weights when pretrained=True) at 1/4, 1/8 and 1/16 resolution,
+    merged back to 1/4 with the same heatmap and offset heads, then fine-tuned on our frames."""
+    import torch
     import torch.nn as nn
+    import torch.nn.functional as F
+    if arch == "mnv3":
+        from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
+        feats = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.IMAGENET1K_V1 if pretrained else None).features
+
+        class BallNetMNV3(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.s4, self.s8, self.s16 = feats[:2], feats[2:4], feats[4:7]    # 16, 24, 40 channels
+                self.merge = nn.Sequential(nn.Conv2d(16 + 24 + 40, 48, 3, padding=1), nn.BatchNorm2d(48),
+                                           nn.ReLU(inplace=True), nn.Conv2d(48, 48, 3, padding=1),
+                                           nn.BatchNorm2d(48), nn.ReLU(inplace=True))
+                self.heat = nn.Conv2d(48, 1, 1)
+                self.off = nn.Conv2d(48, 2, 1)
+                self.heat.bias.data.fill_(-4.0)
+                self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+                self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+            def forward(self, x):
+                x = ((x * 0.25 + 0.45) - self.mean) / self.std      # to_tensor's scaling -> ImageNet's
+                a = self.s4(x)
+                b = self.s8(a)
+                c = self.s16(b)
+                size = a.shape[-2:]
+                f = self.merge(torch.cat([a, F.interpolate(b, size, mode="bilinear"),
+                                          F.interpolate(c, size, mode="bilinear")], 1))
+                return self.heat(f), self.off(f)
+        return BallNetMNV3()
 
     def block(i, o, s=1, d=1):
         return [nn.Conv2d(i, o, 3, s, padding=d, dilation=d), nn.BatchNorm2d(o), nn.ReLU(inplace=True)]
@@ -79,12 +112,16 @@ def to_tensor(rgb):
 
 
 class Detector:
-    def __init__(self, path=WEIGHTS, threshold=THRESHOLD):
+    def __init__(self, path=None, threshold=THRESHOLD):
         import torch
         torch.set_num_threads(1)
         self.torch = torch
-        self.net = _net()
-        self.net.load_state_dict(torch.load(path, map_location="cpu"))
+        if path is None:
+            path = PRETRAINED_WEIGHTS if PRETRAINED_WEIGHTS.exists() else WEIGHTS
+        state = torch.load(path, map_location="cpu")
+        arch = "mnv3" if any(k.startswith("s4.") for k in state) else "scratch"
+        self.net = _net(arch)
+        self.net.load_state_dict(state)
         self.net.eval()
         self.threshold = threshold
 
