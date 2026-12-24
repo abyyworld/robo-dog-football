@@ -1,7 +1,7 @@
 """Real-world physics for the match: motors, battery, heat, air, pitch surface and ball.
 
 Every number here is taken from a datasheet, paper or measurement where one exists; the
-sources are listed in the README ("Realism"). Numbers marked EST are engineering estimates
+sources are listed in docs/details.md ("Realism"). Numbers marked EST are engineering estimates
 where no public figure exists.
 
 What is modelled

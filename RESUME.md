@@ -1,6 +1,6 @@
 # RESUME: robo-dog-football
 
-Read this first when picking the project up again. The README has the full results and run commands.
+Read this first when picking the project up again. `docs/details.md` has the full results and run commands.
 
 ## What it is
 
@@ -43,7 +43,7 @@ Open problem (found 5 Dec, not fixed): the new match video `videos/match_realist
 - `uv sync --all-groups` (Python 3.12 from `.python-version`). Use `--all-groups`, because syncing one group removes the packages of the others. Groups: `rl` (torch, torchvision), `cloud` (Modal).
 - `data/ball/` (2.6 GB, 40 chunks of 300 frames, git-ignored): `uv run --group rl python scripts/make_ball_dataset.py`.
 - Detector: `uv run --group rl python scripts/train_ball_detector.py --passes 6` (default `--arch mnv3`, about 75 min on the Mac; `--arch scratch` gives the old one). The ImageNet weights download from download.pytorch.org on the first run.
-- `policies/*.pt` and `policies/*.out` are git-ignored. They are training checkpoints and logs; the matches run from the tracked `.npz` files and the two tracked detector `.pt` files. Training commands are in the README (`scripts/train_walk.py`, `train_player.py`, `finetune_player.py`).
+- `policies/*.pt` and `policies/*.out` are git-ignored. They are training checkpoints and logs; the matches run from the tracked `.npz` files and the two tracked detector `.pt` files. Training commands are in `docs/details.md` (`scripts/train_walk.py`, `train_player.py`, `finetune_player.py`).
 - `policies/eval_runs/` (git-ignored) holds the saved per-match eval results; rerunning the eval scripts rebuilds it.
 
 ## Only on this Mac, not in git
