@@ -59,4 +59,4 @@ The learned player was the Go2 in half of the matches and the A2 in the other ha
 
 [docs/details.md](docs/details.md) has the physics, the training, every test and the training commands.
 
-The robot models are by Unitree, under the BSD 3-Clause licence: [Go2](assets/go2/LICENSE) from MuJoCo Menagerie and [A2](assets/a2/LICENSE) from unitree_mujoco.
+The code is under the [MIT licence](LICENSE). The robot models are by Unitree, under the BSD 3-Clause licence: [Go2](assets/go2/LICENSE) from MuJoCo Menagerie and [A2](assets/a2/LICENSE) from unitree_mujoco.
